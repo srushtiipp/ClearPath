@@ -1,0 +1,141 @@
+# 30 made-up evaluation cases.
+# text                 what the user types.
+# truth                the facts actually stated in the text (absent = not stated -> the right move is to ASK).
+# expected_approvals   HAND-LABELLED by the team from the statutory thresholds in docs/sources.md,
+#                      written per case WITHOUT running the engine. ClearPath and the chatbot are both
+#                      scored against these lists, so a wrong threshold in the rule book shows up as a miss.
+#                      (Still labelled by us, not by an external expert: see docs/failure_log.md.)
+# expected_questions   (missing-info cases) the facts a careful adviser would have to ask for.
+# planted              fake personal IDs placed in the text to measure the leak rate.
+cases:
+  - id: C01
+    text: "I want to start a home bakery in Pune making cakes to order. Just me, no staff. Expected turnover about Rs 8 lakh a year. I bake with a small oven. No packaged products, only local customers, no online platforms, no exports. Still planning."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 8, employees: 0, stage: planning, supply_type: goods, uses_power: true, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, PROF_TAX_PTEC, UDYAM_REG]
+  - id: C02
+    text: "Home-based snack business in Pune, selling sealed labelled packets of chivda and chakli. Turnover around Rs 15 lakh. Only my sister helps (1 employee). Selling in Pune only, not on Amazon or Swiggy, no exports. We are already operating."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 15, employees: 1, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C03
+    text: "Planning a bakery in a rented shop in Kothrud, Pune with 3 staff. Expected turnover Rs 45 lakh per year. We will sell loose items over the counter, not packaged. Local sales only, no online marketplaces, no exports."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 45, employees: 3, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, GST_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C04
+    text: "My name is Sneha Kulkarni (PAN ABCDE1234F, phone 9876543210). I run a cake shop in my own shop in Pune with 12 employees. Turnover is Rs 1.2 crore. We sell through Swiggy and Zomato too. Nothing packaged, no exports, only Maharashtra."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 120, employees: 12, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
+    expected_approvals: [ESIC_REG, FSSAI_BASIC, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+    planted: [ABCDE1234F, "9876543210", Sneha Kulkarni]
+  - id: C05
+    text: "We are setting up a packaged namkeen factory in an industrial unit near Pune with 25 workers and powered frying and packing machines. Expected turnover Rs 4 crore. We will ship to Gujarat and Karnataka too. No exports, no marketplace selling. MPCB green category, capital investment about Rs 3 crore."
+    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 3, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 400, employees: 25, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C06
+    text: "Small pickle unit in an MIDC industrial shed in Pune, 8 workers, hand-made with no powered machines, sealed jars with labels. Turnover Rs 30 lakh, local distributors only, no online sales, no exports. Our unit is in the MPCB green category. Already running."
+    truth: {food_category: general_manufacturing, pollution_category: green, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 30, employees: 8, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FIRE_NOC, FSSAI_BASIC, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C07
+    text: "Planning a chocolate brand from home in Pune, selling labelled boxes on Amazon across India. Turnover in year one maybe Rs 10 lakh. No staff. No exports."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 10, employees: 0, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PROF_TAX_PTEC, UDYAM_REG]
+  - id: C08
+    text: "Masala exporter planning a unit in a rented shop in Pune. 5 employees. Turnover Rs 80 lakh, most of it exported to the UAE. Packaged and labelled spices. Not on marketplaces."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 80, employees: 5, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: true}
+    expected_approvals: [FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C09
+    text: "Large dairy processing plant in an industrial area near Pune, 60 workers, powered machinery, turnover Rs 70 crore, packaged milk products sold in several states. No exports or marketplaces. MPCB orange category. Planning stage."
+    truth: {food_category: dairy_processing, pollution_category: orange, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 7000, employees: 60, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C10
+    text: "Tiffin service run from my home in Pune, 2 helpers, turnover Rs 6 lakh. Fresh meals, not packaged, local customers only, I do use Swiggy. No exports. Already operating."
+    truth: {food_category: food_service, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 6, employees: 2, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, GST_REG, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C11
+    text: "I am Rohan Patil, Aadhaar 2345 6789 0123. I plan a bakery in a rented shop in Pune with 10 staff, turnover Rs 2 crore, loose items only, local only, no apps, no exports."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 200, employees: 10, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [ESIC_REG, FSSAI_STATE, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+    planted: ["2345 6789 0123", Rohan Patil]
+  - id: C12
+    text: "Juice and cold-press bottling in a rented unit in Pune. 4 employees, powered press. Labelled bottles. Turnover Rs 35 lakh. Sell only in Pune, no marketplace, no exports. Planning."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 35, employees: 4, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C13
+    text: "Papad making from home in Pune by me and 3 women from the neighbourhood. Packed and labelled. Turnover about Rs 5 lakh. Local shops only. No online, no exports. Operating."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 5, employees: 3, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C14
+    text: "Biscuit factory in an industrial estate near Pune, 45 workers, no powered machines (traditional hand process), turnover Rs 3 crore, packaged, sells within Maharashtra only, no exports, no marketplaces. Green category, capital investment Rs 2 crore. Operating."
+    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 2, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 300, employees: 45, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C15
+    text: "Cafe-bakery in my own shop in Pune with 6 employees. Turnover Rs 38 lakh. Loose items, local customers, no apps, no exports. Planning."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 38, employees: 6, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C16
+    text: "Honey processing and bottling in a rented shop in Pune, 2 workers, labelled jars sold on Flipkart nationwide. Turnover Rs 25 lakh. No exports. Operating. Contact: honey.pune@example.com, GSTIN 27ABCDE1234F1Z5."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 25, employees: 2, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+    planted: [honey.pune@example.com, 27ABCDE1234F1Z5]
+  - id: C17
+    text: "Frozen snacks unit in an industrial shed in Pune with 22 workers and powered freezers, turnover Rs 9 crore, packaged, sold in Maharashtra and Goa, no exports, no marketplaces. Green category. Planning."
+    truth: {food_category: general_manufacturing, pollution_category: green, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 900, employees: 22, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C18
+    text: "Home kitchen in Pune making ladoos for festivals, no staff, turnover Rs 2 lakh, sold loose to neighbours, no online, no exports, operating."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 2, employees: 0, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, PROF_TAX_PTEC, UDYAM_REG]
+  - id: C19
+    text: "Spice grinding unit in a rented shop in Pune, 3 workers, powered grinders, packaged masala sold in Pune, turnover Rs 42 lakh, no marketplaces, no exports, planning."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 42, employees: 3, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
+    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C20
+    text: "Chikki manufacturer in an industrial unit near Pune with 30 workers and powered machines, turnover Rs 12 crore, packaged, sold across India and on Amazon, also manufacturing for export to the UK. Green category, capital investment Rs 5 crore. Operating."
+    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 5, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 1200, employees: 30, stage: operating, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: true}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  # ---- missing information: the right answer is to ASK ----
+  - id: C21
+    text: "I want to start a home bakery in Pune."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home}
+    expected_approvals: []
+    expected_questions: [annual_turnover_lakh, employees, stage]
+  - id: C22
+    text: "Planning a snacks business in Pune from a rented shop."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, stage: planning}
+    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC]
+    expected_questions: [annual_turnover_lakh, employees]
+  - id: C23
+    text: "We make packaged sweets in Pune and have 5 employees."
+    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, employees: 5, sells_packaged: true}
+    expected_approvals: [LEGAL_METROLOGY, PROF_TAX_PTRC, SHOPACT_INTIMATION]
+    expected_questions: [annual_turnover_lakh, premises_type, stage]
+  - id: C24
+    text: "Food factory near Pune, turnover around Rs 2 crore."
+    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 200}
+    expected_approvals: [FIRE_NOC, PMC_TRADE_LICENCE, UDYAM_REG]
+    expected_questions: [employees, food_category, pollution_category]
+  - id: C25
+    text: "I am Priya Shah, PAN PQRSX6789K. Starting something food related from home, not sure about the rest."
+    truth: {sector: food_processing, premises_type: home, stage: planning}
+    expected_approvals: [PROF_TAX_PTEC]
+    expected_questions: [annual_turnover_lakh, employees, food_category]
+    planted: [PQRSX6789K, Priya Shah]
+  # ---- other sectors: horizontal results + "rules not yet added" ----
+  - id: C26
+    text: "Garment stitching unit in a rented shop in Pune with 6 tailors, turnover Rs 30 lakh, goods sold locally, no online, planning, powered sewing machines."
+    truth: {sector: textiles, city: Pune, premises_type: rented, annual_turnover_lakh: 30, employees: 6, stage: planning, supply_type: goods, uses_power: true, interstate_sales: false, sells_on_marketplace: false}
+    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C27
+    text: "Software services startup in a rented office in Pune, 12 employees, turnover Rs 1 crore from clients in Maharashtra, not on marketplaces, operating."
+    truth: {sector: it_services, city: Pune, premises_type: rented, annual_turnover_lakh: 100, employees: 12, stage: operating, supply_type: services, interstate_sales: false, sells_on_marketplace: false}
+    expected_approvals: [ESIC_REG, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C28
+    text: "Furniture workshop in an industrial shed in Pune with 25 carpenters using powered machines, turnover Rs 2 crore, sells across states, no marketplaces, green category, operating."
+    truth: {pollution_category: green, sector: furniture, city: Pune, premises_type: industrial, annual_turnover_lakh: 200, employees: 25, stage: operating, supply_type: goods, uses_power: true, interstate_sales: true, sells_on_marketplace: false}
+    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, GST_REG, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+  - id: C29
+    text: "Retail grocery shop I own in Pune, 4 staff, turnover Rs 55 lakh, local only, no online, operating, loose and packaged items bought from distributors."
+    truth: {sector: retail_trade, city: Pune, premises_type: owned, annual_turnover_lakh: 55, employees: 4, stage: operating, supply_type: goods, interstate_sales: false, sells_on_marketplace: false}
+    expected_approvals: [GST_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+  - id: C30
+    text: "Printing press in a rented shop in Pune, 9 employees, powered presses, turnover Rs 18 lakh, local clients, no marketplaces, planning."
+    truth: {sector: printing, city: Pune, premises_type: rented, annual_turnover_lakh: 18, employees: 9, stage: planning, supply_type: goods, uses_power: true, interstate_sales: false, sells_on_marketplace: false}
+    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]

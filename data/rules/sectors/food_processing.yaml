@@ -1,0 +1,80 @@
+# LAYER 2: food processing in depth. Evaluated only when sector = food_processing.
+# Source for all three rules: FoSCoS "Kind of Business" eligibility chart, updated 01.04.2026.
+# The three FSSAI tiers are mutually exclusive: a business holds one of them.
+snapshot_date: 2026-11-17
+rules:
+  - id: FSSAI_BASIC
+    name: FSSAI basic registration
+    authority: Food Safety and Standards Authority of India (FoSCoS)
+    layer: sector
+    sector: food_processing
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: annual_turnover_lakh, op: lte, value: 150}
+        - {fact: food_category, op: in, value: [general_manufacturing, dairy_processing, meat_processing, food_service]}
+        - {fact: exports_food, op: eq, value: false}
+    why: "Turnover up to Rs 1.5 crore needs basic registration (limits revised from 1 April 2026). Not available to grain milling, proprietary food/health supplements, 100% EOUs or exporter-manufacturers."
+    depends_on: []
+    documents: [photo, identity_proof, premises_proof]
+    official_timeline_days: null
+    estimate_days: 7
+    fee_inr: 100
+    fee_note: "Rs 100 per the FoSCoS chart"
+    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
+    source_note: "FoSCoS Kind of Business eligibility chart, updated 01.04.2026, pp. 1-3. Food-service (tiffin/catering) assumed to follow the same turnover tiers; confirm."
+    last_checked: 2026-11-17
+    verified: true
+
+  - id: FSSAI_STATE
+    name: FSSAI state licence
+    authority: Food Safety and Standards Authority of India (FoSCoS)
+    layer: sector
+    sector: food_processing
+    mandatory: true
+    applies_if:
+      any:
+        - all:
+            - {fact: annual_turnover_lakh, op: gt, value: 150}
+            - {fact: annual_turnover_lakh, op: lte, value: 5000}
+            - {fact: food_category, op: in, value: [general_manufacturing, dairy_processing, meat_processing, food_service]}
+            - {fact: exports_food, op: eq, value: false}
+        - all:
+            - {fact: food_category, op: eq, value: grain_milling}
+            - {fact: exports_food, op: eq, value: false}
+    why: "Turnover above Rs 1.5 crore up to Rs 50 crore needs a state licence. All grain, cereal and pulse milling units need a state licence whatever their turnover."
+    depends_on: [PMC_TRADE_LICENCE]
+    depends_basis: "estimate: municipal NOC/licence is usually asked with the application"
+    documents: [photo, identity_proof, premises_proof, layout_plan, machinery_list, water_test_report, food_safety_plan]
+    official_timeline_days: null
+    estimate_days: 60
+    fee_inr: null
+    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
+    source_note: "FoSCoS chart, updated 01.04.2026, pp. 2-3: 'All Grains, Cereals, Pulses Milling units without any limit on turnover threshold' under State."
+    last_checked: 2026-11-17
+    verified: true
+
+  - id: FSSAI_CENTRAL
+    name: FSSAI central licence
+    authority: Food Safety and Standards Authority of India (FoSCoS)
+    layer: sector
+    sector: food_processing
+    mandatory: true
+    applies_if:
+      any:
+        - all:
+            - {fact: annual_turnover_lakh, op: gt, value: 5000}
+            - {fact: food_category, op: ne, value: grain_milling}
+        - {fact: food_category, op: in, value: [proprietary_food_supplements, eou_exporter]}
+        - {fact: exports_food, op: eq, value: true}
+    why: "Turnover above Rs 50 crore needs a central licence. Proprietary food, health supplements and nutraceuticals, 100% export-oriented units and exporter-manufacturers need a central licence whatever their turnover."
+    depends_on: []
+    documents: [photo, identity_proof, premises_proof, layout_plan, machinery_list, water_test_report, food_safety_plan]
+    official_timeline_days: null
+    estimate_days: 60
+    fee_inr: 7500
+    fee_note: "Rs 7,500 per year per the FoSCoS chart"
+    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
+    source_note: "FoSCoS chart, updated 01.04.2026, pp. 3-4. The chart defines an exporter-manufacturer as one making food to the importing country's standards; confirm your export activity fits."
+    last_checked: 2026-11-17
+    verified: true

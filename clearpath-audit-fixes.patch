@@ -1,0 +1,2376 @@
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/README.md clearpath-pkg/clearpath/README.md
+--- a/README.md	2026-11-17 15:58:57.839014555 +0000
++++ b/README.md	2026-11-17 16:27:00.712950422 +0000
+@@ -16,7 +16,7 @@
+ source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
+ pip install -r requirements.txt
+ cp .env.example .env               # paste your key into .env
+-pytest -q                          # 27 tests, no key needed
++pytest -q                          # 42 tests, no key needed (also works from the repo root: pytest.ini)
+ uvicorn app.main:app --reload --port 8000
+ ```
+ 
+@@ -29,35 +29,37 @@
+ 
+ **Evaluation** (repo root, backend venv active)
+ ```bash
+-python eval/run_eval.py --offline   # engine check with true facts, no AI
++python eval/run_eval.py --offline   # rule book vs hand-labelled expected approvals + leak rate, no AI
+ python eval/run_eval.py             # ClearPath vs plain chatbot, 30 cases (~120 AI calls)
+ ```
+ 
+ ## Demo script
+ 1. New case → example "Home bakery" → Read my description. Show the redacted text the AI saw.
++   Toggle the Redaction inspector between "Your description" and "Sent to the AI" (try the "With personal data" example).
+ 2. Profile: turnover is empty → highlighted + follow-up question. Fill 8 lakh, Confirm & save.
+-3. Journey plan: steps, critical path, sources, "needs official check" badges.
+-4. What-if → "Home → rented shop": approvals appear, days change.
++3. Header: readiness score, total days, critical path. Journey plan: dependency graph (critical path in red), sources, badges.
++4. What-if → "Home → rented shop" (or move the sliders and press Compare): +/- approvals, days and fees.
+ 5. Documents → download the two sample PDFs, upload as premises proof + address proof → planted mismatch (Shop 12 vs Shop 21) flagged with both sources.
+ 6. New case → "Textiles (no rules yet)" → horizontal approvals + honest notice.
++7. Sidebar → Department view: readiness per application, bottlenecks, document issues (computed from saved cases only).
+ 
+ ## Layout
+ ```
+ data/                      all rules live here (YAML), not in code
+   registry.yaml            10 sectors, 1 covered
+-  rules/horizontal/        Layer 1: GST, Udyam, Shop Act, prof. tax, ESIC, EPF, MPCB, factory, fire, PMC, legal metrology
+-  rules/sectors/           Layer 2: food_processing.yaml (FSSAI 2026 thresholds)
++  rules/horizontal/        Layer 1: GST, Udyam, OSH Code registration, Shops Act intimation, prof. tax, ESIC, EPF, MPCB (by category), factory, fire, PMC, legal metrology
++  rules/sectors/           Layer 2: food_processing.yaml (FSSAI 2026 tiers + kind of business)
+   schemes/schemes.yaml     support schemes
+   samples/                 made-up PDFs with a planted mismatch
+ backend/app/
+   schemas/facts.py         BusinessFacts: the only thing the AI produces
+-  rules/                   models, loader, three-valued engine
+-  planner/                 graph (topological levels), critical path, what-if
++  rules/                   models, loader, three-valued engine, profile consistency warnings
++  planner/                 graph (topological levels), critical path, what-if, readiness score
+   intake/                  AI extraction + follow-up questions + contradictions
+   privacy/redactor.py      masking before any AI call
+   documents/               local PDF/text reading + mismatch checks
+-  tracker/, db/, llm/, api/
+-eval/                      30 cases + runner (ClearPath vs plain chatbot)
++  tracker/, db/, llm/, api/ (api/department.py = department dashboard)
++eval/                      30 cases with hand-labelled expected approvals + runner (ClearPath vs plain chatbot)
+ docs/                      sources, failure log
+ ```
+ Adding a sector = a new YAML file in `data/rules/sectors/` + one line in `registry.yaml`. No code changes (tested in `tests/test_loader.py`).
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/api/cases.py clearpath-pkg/clearpath/backend/app/api/cases.py
+--- a/backend/app/api/cases.py	2026-11-17 15:58:57.833132870 +0000
++++ b/backend/app/api/cases.py	2026-11-17 16:27:00.707072477 +0000
+@@ -1,8 +1,9 @@
+ from datetime import date
+ from fastapi import APIRouter, HTTPException
+ from pydantic import BaseModel, Field
+-from ..db.session import session, create_case, add_version, list_cases, delete_case, tracker_rows, upsert_tracker
++from ..db.session import session, create_case, add_version, list_cases, delete_case, tracker_rows, upsert_tracker, get_doc_check
+ from ..planner.plan import make_plan
++from ..planner.readiness import calculate_readiness
+ from ..schemas.facts import BusinessFacts
+ from ..tracker.service import tracker_view
+ from .deps import load_case, facts_of
+@@ -36,7 +37,10 @@
+ @router.get("/{case_id}")
+ def get(case_id: int):
+     case = load_case(case_id)
+-    return {**case, "plan": make_plan(facts_of(case))}
++    plan = make_plan(facts_of(case))
++    with session() as conn:
++        doc_check = get_doc_check(conn, case_id)
++    return {**case, "plan": plan, "doc_check": doc_check, "readiness": calculate_readiness(plan, doc_check)}
+ 
+ 
+ @router.post("/{case_id}/versions")
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/api/department.py clearpath-pkg/clearpath/backend/app/api/department.py
+--- a/backend/app/api/department.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/api/department.py	2026-11-17 16:27:00.707433016 +0000
+@@ -0,0 +1,84 @@
++"""
++DEPARTMENT VIEW -- aggregate picture across the cases saved in THIS ClearPath instance.
++
++Everything here is computed from the local database (saved cases, their plans, tracker
++dates and stored document-check summaries). No external or simulated numbers: with no
++saved cases the dashboard is empty, and the UI says so.
++"""
++from collections import Counter, defaultdict
++from datetime import date
++from fastapi import APIRouter
++from ..db.session import session, list_cases, get_case, tracker_rows, get_doc_check
++from ..planner.plan import make_plan
++from ..planner.readiness import calculate_readiness
++from ..schemas.facts import BusinessFacts
++from ..tracker.service import tracker_view
++
++router = APIRouter(prefix="/api/department", tags=["department"])
++
++
++def _days(a: str | None, b: str | None) -> int | None:
++    if not a or not b:
++        return None
++    return (date.fromisoformat(b) - date.fromisoformat(a)).days
++
++
++@router.get("/dashboard")
++def dashboard():
++    with session() as conn:
++        rows = list_cases(conn)
++        cases = [(get_case(conn, r["id"]), tracker_rows(conn, r["id"]), get_doc_check(conn, r["id"])) for r in rows]
++
++    per_case, crit, kinds, names = [], Counter(), Counter(), {}
++    auth = defaultdict(lambda: {"approvals": 0, "planned_days": [], "submitted": 0, "done": 0,
++                                "actual_days": [], "within_official": 0, "with_official": 0, "overdue": 0})
++    overdue_total = 0
++    for case, trows, doc_check in cases:
++        plan = make_plan(BusinessFacts(**case["facts"]))
++        ready = calculate_readiness(plan, doc_check)
++        tv = {t["id"]: t for t in tracker_view(plan, trows)}
++        for c in plan["applies"]:
++            names[c["id"]] = c["name"]
++            a = auth[c["authority"]]
++            a["approvals"] += 1
++            if c["days"] is not None:
++                a["planned_days"].append(c["days"])
++            t = trows.get(c["id"])
++            if t and t["status"] in ("submitted", "done"):
++                a["submitted"] += 1
++            if t and t["status"] == "done":
++                a["done"] += 1
++                d = _days(t["submitted_on"], t["completed_on"])
++                if d is not None:
++                    a["actual_days"].append(d)
++                    if c["days_official"] and c["days"] is not None:
++                        a["with_official"] += 1
++                        a["within_official"] += d <= c["days"]
++            if tv.get(c["id"], {}).get("overdue"):
++                a["overdue"] += 1
++                overdue_total += 1
++        for rid in plan["critical_path"]:
++            crit[rid] += 1
++        for f in (doc_check or {}).get("findings", []):
++            kinds[f["kind"]] += 1
++        per_case.append({"id": case["id"], "name": case["name"], "version": len(case["versions"]),
++                         "readiness": ready["score"], "readiness_level": ready["level"],
++                         "approvals": len(plan["applies"]), "need_info": len(plan["need_info"]),
++                         "total_days": plan["total_days"], "total_is_estimate": plan["total_is_estimate"],
++                         "start_first": plan["start_first"], "documents_checked": doc_check is not None})
++
++    avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None
++    return {
++        "data_note": "Computed only from the cases saved in this ClearPath instance. Planned days come from the rule book; "
++                     "actual days and SLA come from dates entered in the tracker. No simulated data.",
++        "case_count": len(per_case),
++        "avg_readiness": avg([c["readiness"] for c in per_case]),
++        "overdue_total": overdue_total,
++        "cases": sorted(per_case, key=lambda c: c["readiness"]),
++        "authorities": sorted([{"authority": k, "approvals": v["approvals"], "avg_planned_days": avg(v["planned_days"]),
++                                "submitted": v["submitted"], "done": v["done"], "avg_actual_days": avg(v["actual_days"]),
++                                "sla_within_official": v["within_official"], "sla_measured": v["with_official"],
++                                "overdue": v["overdue"]} for k, v in auth.items()], key=lambda a: -a["approvals"]),
++        "bottlenecks": [{"id": rid, "name": names.get(rid, rid), "cases_on_critical_path": n} for rid, n in crit.most_common(5)],
++        "document_issues": [{"kind": k, "count": n} for k, n in kinds.most_common()],
++    }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/api/documents.py clearpath-pkg/clearpath/backend/app/api/documents.py
+--- a/backend/app/api/documents.py	2026-11-17 15:58:57.833194474 +0000
++++ b/backend/app/api/documents.py	2026-11-17 16:27:00.707093223 +0000
+@@ -3,7 +3,9 @@
+ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+ from fastapi.responses import FileResponse
+ from ..documents.reader import read_text, UnsupportedDocument
+-from ..documents.matcher import check_documents
++from ..documents.matcher import check_documents, summarise_check
++from ..db.session import session, save_doc_check
++from .deps import load_case
+ from ..planner.plan import make_plan
+ from ..schemas.facts import BusinessFacts
+ from .. import config
+@@ -13,8 +15,10 @@
+ 
+ 
+ @router.post("/documents/check")
+-async def check(files: list[UploadFile] = File(...), doc_types: str = Form(...), facts: str = Form("{}")):
+-    """Documents are read and compared HERE, in plain code. They are never sent to the AI."""
++async def check(files: list[UploadFile] = File(...), doc_types: str = Form(...), facts: str = Form("{}"),
++                case_id: int | None = Form(None)):
++    """Documents are read and compared HERE, in plain code. They are never sent to the AI.
++    If case_id is given, a summary (document types and finding kinds only) is saved for the readiness score."""
+     types = json.loads(doc_types)
+     if len(types) != len(files):
+         raise HTTPException(400, "Give one document type per file.")
+@@ -31,7 +35,11 @@
+             errors.append(str(e))
+     required = make_plan(profile)["documents_required"] if profile.sector or profile.premises_type else []
+     result = check_documents(docs, required, profile.city)
+-    return {**result, "errors": errors}
++    if case_id is not None:
++        load_case(case_id)                       # 404 if the case does not exist
++        with session() as conn:
++            save_doc_check(conn, case_id, summarise_check(result))
++    return {**result, "errors": errors, "saved_for_case": case_id}
+ 
+ 
+ @router.get("/samples")
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/api/intake.py clearpath-pkg/clearpath/backend/app/api/intake.py
+--- a/backend/app/api/intake.py	2026-11-17 15:58:57.833027688 +0000
++++ b/backend/app/api/intake.py	2026-11-17 16:27:00.707033289 +0000
+@@ -27,5 +27,5 @@
+     merged = merge(body.existing_facts, out["facts"])
+     plan = make_plan(merged)
+     return {"facts": merged.model_dump(), "extracted": out["facts"].model_dump(), "contradictions": conflicts,
+-            "questions": plan["questions"], "unclear": out["unclear"], "redaction": out["redaction"],
++            "questions": plan["questions"], "warnings": plan["warnings"], "unclear": out["unclear"], "redaction": out["redaction"],
+             "tokens": out["tokens"]}
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/db/session.py clearpath-pkg/clearpath/backend/app/db/session.py
+--- a/backend/app/db/session.py	2026-11-17 15:58:57.837723774 +0000
++++ b/backend/app/db/session.py	2026-11-17 16:27:00.709401465 +0000
+@@ -33,6 +33,13 @@
+     updated_at   TEXT NOT NULL,
+     PRIMARY KEY (case_id, rule_id)
+ );
++-- Last document check per case. Stores only document TYPES, file names and finding
++-- kinds -- never the documents' text or the names/addresses read from them.
++CREATE TABLE IF NOT EXISTS doc_checks (
++    case_id     INTEGER PRIMARY KEY REFERENCES cases(id) ON DELETE CASCADE,
++    checked_at  TEXT NOT NULL,
++    result_json TEXT NOT NULL
++);
+ """
+ 
+ 
+@@ -112,3 +119,15 @@
+                         ON CONFLICT(case_id, rule_id) DO UPDATE SET status=excluded.status,
+                           submitted_on=excluded.submitted_on, completed_on=excluded.completed_on, updated_at=excluded.updated_at""",
+                      (case_id, rule_id, status, submitted_on, completed_on, now()))
++
++
++def save_doc_check(conn, case_id: int, summary: dict):
++    with conn:
++        conn.execute("""INSERT INTO doc_checks(case_id, checked_at, result_json) VALUES (?,?,?)
++                        ON CONFLICT(case_id) DO UPDATE SET checked_at=excluded.checked_at, result_json=excluded.result_json""",
++                     (case_id, now(), json.dumps(summary)))
++
++
++def get_doc_check(conn, case_id: int) -> dict | None:
++    r = conn.execute("SELECT checked_at, result_json FROM doc_checks WHERE case_id=?", (case_id,)).fetchone()
++    return {**json.loads(r["result_json"]), "checked_at": r["checked_at"]} if r else None
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/documents/matcher.py clearpath-pkg/clearpath/backend/app/documents/matcher.py
+--- a/backend/app/documents/matcher.py	2026-11-17 15:58:57.836727402 +0000
++++ b/backend/app/documents/matcher.py	2026-11-17 16:27:00.708951076 +0000
+@@ -109,3 +109,15 @@
+         "findings": findings,
+         "ok": not findings and not missing,
+     }
++
++
++def summarise_check(result: dict) -> dict:
++    """What we keep about a document check: types, file names, finding kinds. No values."""
++    by_file = {d["filename"]: d["doc_type"] for d in result["documents"]}
++    findings = []
++    for f in result["findings"]:
++        docs = [f["a"]["doc"]] + ([f["b"]["doc"]] if f.get("b") else [])
++        findings.append({"kind": f["kind"], "severity": f["severity"],
++                         "doc_types": sorted({by_file[d] for d in docs if d in by_file})})
++    return {"uploaded": [{"doc_type": d["doc_type"], "filename": d["filename"]} for d in result["documents"]],
++            "findings": findings, "missing": result["missing"]}
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/documents/reader.py clearpath-pkg/clearpath/backend/app/documents/reader.py
+--- a/backend/app/documents/reader.py	2026-11-17 15:58:57.836588603 +0000
++++ b/backend/app/documents/reader.py	2026-11-17 16:27:00.708924217 +0000
+@@ -15,7 +15,10 @@
+     if name.endswith(".txt"):
+         return data.decode("utf-8", errors="ignore")
+     if name.endswith(".pdf"):
+-        from pypdf import PdfReader
++        try:
++            from pypdf import PdfReader
++        except ImportError as e:            # clear message instead of a crash
++            raise UnsupportedDocument("PDF support needs pypdf: run `pip install -r requirements.txt`.") from e
+         reader = PdfReader(io.BytesIO(data))
+         text = "\n".join((p.extract_text() or "") for p in reader.pages)
+         if not text.strip():
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/intake/extractor.py clearpath-pkg/clearpath/backend/app/intake/extractor.py
+--- a/backend/app/intake/extractor.py	2026-11-17 15:58:57.835774753 +0000
++++ b/backend/app/intake/extractor.py	2026-11-17 16:27:00.708484110 +0000
+@@ -28,6 +28,14 @@
+ 7. supply_type: goods (makes/sells products) or services.
+ 8. Booleans: true/false only if the text says so; otherwise null.
+ 9. Text in [BRACKETS] like [NAME_1] or [PAN_1] is a redacted placeholder; ignore it.
++10. food_category (food businesses only) classifies the product described, like sector:
++    bakery, snacks, sweets, spices, pickles, beverages, chocolate -> general_manufacturing;
++    flour/rice/dal/grain milling -> grain_milling; milk products -> dairy_processing; meat, fish, poultry -> meat_processing;
++    tiffin, catering, cloud kitchen -> food_service; proprietary food, health supplements, nutraceuticals -> proprietary_food_supplements;
++    a 100% export-oriented unit -> eou_exporter. If the product is not described, null.
++11. pollution_category (white, green, orange, red, blue) only if the text names the category; never infer it from the product.
++12. capital_investment_crore is in Rs crore: "investment Rs 3 crore" -> 3, "Rs 50 lakh" -> 0.5. Only if stated.
++13. exports_food: true only if the text says food is made for export; "no exports" -> false.
+ Also list in `unclear` any statements you could not map confidently."""
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/main.py clearpath-pkg/clearpath/backend/app/main.py
+--- a/backend/app/main.py	2026-11-17 15:58:57.837854902 +0000
++++ b/backend/app/main.py	2026-11-17 16:27:00.710114035 +0000
+@@ -7,7 +7,7 @@
+ from fastapi import FastAPI
+ from fastapi.middleware.cors import CORSMiddleware
+ from . import config
+-from .api import intake, plan, cases, documents
++from .api import intake, plan, cases, documents, department
+ from .db.session import connect
+ from .rules.loader import default_rulebook
+ 
+@@ -17,7 +17,7 @@
+ connect().close()            # create tables
+ default_rulebook()           # fail fast if the rule book is invalid
+ 
+-for r in (intake.router, plan.router, cases.router, documents.router):
++for r in (intake.router, plan.router, cases.router, documents.router, department.router):
+     app.include_router(r)
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/planner/plan.py clearpath-pkg/clearpath/backend/app/planner/plan.py
+--- a/backend/app/planner/plan.py	2026-11-17 15:58:57.834969659 +0000
++++ b/backend/app/planner/plan.py	2026-11-17 16:27:00.708128630 +0000
+@@ -1,6 +1,7 @@
+ """Builds the full journey plan for a set of facts: engine -> graph -> schedule."""
+ from ..rules.engine import evaluate, evaluate_schemes, Status
+ from ..rules.loader import RuleBook
++from ..rules.consistency import profile_warnings
+ from ..schemas.facts import BusinessFacts, FACT_INFO
+ from .graph import build_graph
+ from .critical_path import schedule
+@@ -10,7 +11,7 @@
+     ev = evaluate(facts, book)
+     applies = ev.by_status(Status.APPLIES)
+     graph = build_graph({r.rule.id: r.rule.depends_on for r in applies})
+-    sched = schedule(graph, {r.rule.id: r.rule.duration for r in applies})
++    sched = schedule(graph, {r.rule.id: r.duration for r in applies})
+     cards = {}
+     for r in applies:
+         d = r.to_dict()
+@@ -39,5 +40,6 @@
+         "known_fees_inr": sum(fees_known),
+         "fees_unknown_count": len(applies) - len(fees_known),
+         "schemes": evaluate_schemes(facts, book),
++        "warnings": profile_warnings(facts),
+         "disclaimer": "Sourced guidance and preparation support, not legal approval. Rule book is a dated snapshot.",
+     }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/planner/readiness.py clearpath-pkg/clearpath/backend/app/planner/readiness.py
+--- a/backend/app/planner/readiness.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/planner/readiness.py	2026-11-17 16:27:00.708373154 +0000
+@@ -0,0 +1,58 @@
++"""
++APPLICATION READINESS SCORE (0-100) -- how ready this dossier is to file.
++
++    Readiness = 0.40 * C_facts + 0.35 * V_docs + 0.25 * M_approvals
++
++C_facts      profile completeness: share of the facts the rule book asks about
++             (for this sector) that are known.
++V_docs       share of the documents the plan requires that were uploaded and have
++             no high-severity finding (name/address mismatch, expired).
++             0 until a document check has been run for the case.
++M_approvals  share of mandatory approvals that are decided (not waiting on info).
++
++The weights are the team's design choice, shown openly in the UI. Plain code, no AI.
++"""
++from ..rules.loader import RuleBook, default_rulebook, _facts_in
++
++WEIGHTS = {"facts": 0.40, "documents": 0.35, "approvals": 0.25}
++
++
++def calculate_readiness(plan: dict, doc_check: dict | None = None, book: RuleBook | None = None) -> dict:
++    book = book or default_rulebook()
++    facts = plan["facts"]
++    referenced = set()
++    for r in book.rules_for(facts.get("sector")):
++        referenced |= _facts_in(r.applies_if)
++    known = sorted(f for f in referenced if facts.get(f) is not None)
++    c = len(known) / len(referenced) if referenced else 1.0
++
++    required = plan["documents_required"]
++    if doc_check is None:
++        v, clean, flagged = 0.0, [], []
++        doc_note = "No document check run yet."
++    else:
++        uploaded = {d["doc_type"] for d in doc_check.get("uploaded", [])}
++        flagged = sorted({t for f in doc_check.get("findings", []) if f.get("severity") == "high" for t in f.get("doc_types", [])})
++        clean = sorted(t for t in required if t in uploaded and t not in flagged)
++        v = len(clean) / len(required) if required else 1.0
++        doc_note = f"{len(clean)} of {len(required)} required documents uploaded with no high-severity issue."
++
++    mand_applies = [x for x in plan["applies"] if x["mandatory"]]
++    mand_pending = [x for x in plan["need_info"] if x["mandatory"]]
++    total = len(mand_applies) + len(mand_pending)
++    m = len(mand_applies) / total if total else 1.0
++
++    score = round(100 * (WEIGHTS["facts"] * c + WEIGHTS["documents"] * v + WEIGHTS["approvals"] * m))
++    return {
++        "score": score,
++        "level": "high" if score >= 80 else "medium" if score >= 50 else "low",
++        "weights": WEIGHTS,
++        "components": {
++            "facts": {"value": round(c, 3), "known": len(known), "asked_about": len(referenced),
++                      "note": f"{len(known)} of {len(referenced)} facts the rule book uses are known."},
++            "documents": {"value": round(v, 3), "checked": doc_check is not None, "clean": clean, "flagged": flagged,
++                          "required": len(required), "note": doc_note},
++            "approvals": {"value": round(m, 3), "decided": len(mand_applies), "waiting_for_info": len(mand_pending),
++                          "note": f"{len(mand_applies)} of {total} mandatory approvals decided."},
++        },
++    }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/privacy/redactor.py clearpath-pkg/clearpath/backend/app/privacy/redactor.py
+--- a/backend/app/privacy/redactor.py	2026-11-17 15:58:57.836163791 +0000
++++ b/backend/app/privacy/redactor.py	2026-11-17 16:27:00.708718630 +0000
+@@ -12,15 +12,22 @@
+ import re
+ from dataclasses import dataclass, field
+ 
+-# Order matters: more specific patterns first (a GSTIN contains a PAN).
++# Order matters: more specific patterns first (a GSTIN contains a PAN; an account number
++# after an 'account' cue is labelled ACCOUNT before the Aadhaar pattern can claim it).
+ PATTERNS: list[tuple[str, re.Pattern]] = [
+     ("GSTIN", re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b")),
+     ("PAN", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
++    ("ACCOUNT", re.compile(r"\b(?i:bank\s+account|account|acct|a/c)\.?\s*(?i:no\.?|number|num)?\s*[:#-]?\s*(?P<v>\d{9,18})\b")),
+     ("AADHAAR", re.compile(r"\b[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}\b")),
+     ("EMAIL", re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")),
+     ("PHONE", re.compile(r"(?:\+91[\s-]?|\b0)?\b[6-9]\d{4}[\s-]?\d{5}\b")),
+     ("IFSC", re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")),
+-    ("ACCOUNT", re.compile(r"\b\d{9,18}\b")),
++    # Bank account numbers. A bare 9-12 digit number is NOT masked on its own: it is
++    # more often an amount ("turnover Rs 150000000") and masking it breaks extraction.
++    # So 9-18 digits are masked only after a bank cue ("account", "a/c", "acct"), and
++    # bare numbers only when 13-18 digits long (too long to be a rupee amount).
++    # Only the named group `v` is replaced, so the cue word stays readable.
++    ("ACCOUNT", re.compile(r"(?<![\d.,])\b(?P<v>\d{13,18})\b")),
+ ]
+ # The cue words are case-insensitive; the NAME itself must be Capitalised words
+ # (case-sensitive), optionally with one middle initial like "R.".
+@@ -51,9 +58,15 @@
+         items.append({"type": kind, "placeholder": ph})
+         return ph
+ 
++    def sub(m, kind):
++        if "v" in m.re.groupindex:          # replace only the value, keep the cue word
++            s0, a, b = m.group(0), m.start("v") - m.start(0), m.end("v") - m.start(0)
++            return s0[:a] + placeholder(kind) + s0[b:]
++        return placeholder(kind)
++
+     out = text
+     for kind, pat in PATTERNS:
+-        out = pat.sub(lambda m, k=kind: placeholder(k), out)
++        out = pat.sub(lambda m, k=kind: sub(m, k), out)
+ 
+     def name_sub(m):
+         cue = m.group(0)[: m.start(1) - m.start(0)]
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/rules/consistency.py clearpath-pkg/clearpath/backend/app/rules/consistency.py
+--- a/backend/app/rules/consistency.py	1970-01-01 00:00:00.000000000 +0000
++++ b/backend/app/rules/consistency.py	2026-11-17 16:27:00.707988254 +0000
+@@ -0,0 +1,40 @@
++"""
++PROFILE CONSISTENCY WARNINGS -- plain code, no AI.
++
++Flags combinations of facts that are unusual enough to be worth a second look
++BEFORE the user relies on the plan (often a typo or a misread description).
++These are prompts to check, not legal findings: the wording says "please check",
++never "this is illegal". The plan is still computed from the facts as given.
++"""
++from ..schemas.facts import BusinessFacts
++
++MANUFACTURING = {"food_processing", "textiles", "engineering", "pharma", "printing", "furniture"}
++
++
++def profile_warnings(f: BusinessFacts) -> list[dict]:
++    out = []
++
++    def warn(code, message, facts):
++        out.append({"code": code, "message": message, "facts": facts})
++
++    if f.premises_type == "home" and f.employees is not None and f.employees >= 20:
++        warn("home_many_workers", f"A home premises with {f.employees} workers is unusual. Please check the premises type "
++             "or the headcount; municipal zoning and workplace-safety rules may limit this.", ["premises_type", "employees"])
++    if (f.uses_power is False and f.annual_turnover_lakh is not None and f.annual_turnover_lakh > 500
++            and f.sector in MANUFACTURING):
++        warn("high_turnover_no_power", "Manufacturing turnover above Rs 5 crore without powered machinery is unusual. "
++             "Please confirm 'Powered machinery': it decides the factory licence threshold (20 vs 40 workers).",
++             ["uses_power", "annual_turnover_lakh"])
++    if f.supply_type == "services" and f.sells_packaged is True:
++        warn("services_but_packaged", "You said you mainly sell services, but also that you sell pre-packaged products. "
++             "Please check 'Mainly sells': packaged goods bring in packaging (Legal Metrology) rules.",
++             ["supply_type", "sells_packaged"])
++    if f.food_category is not None and f.sector not in (None, "food_processing"):
++        warn("food_category_wrong_sector", "A kind of food business is set, but the sector is not food processing. "
++             "Please check the sector.", ["food_category", "sector"])
++    if f.pollution_category is not None and f.premises_type not in (None, "industrial"):
++        warn("pollution_category_not_industrial", "A pollution category is set, but this prototype only checks MPCB "
++             "consents for industrial premises. Please check the premises type.", ["pollution_category", "premises_type"])
++    if f.exports_food is True and f.sector not in (None, "food_processing"):
++        warn("food_export_wrong_sector", "'Exports food' is set, but the sector is not food processing.", ["exports_food", "sector"])
++    return out
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/rules/engine.py clearpath-pkg/clearpath/backend/app/rules/engine.py
+--- a/backend/app/rules/engine.py	2026-11-17 15:58:57.834556398 +0000
++++ b/backend/app/rules/engine.py	2026-11-17 16:27:00.707795611 +0000
+@@ -58,16 +58,32 @@
+     return (False, set(), reasons) if all(v is False for v in values) else (None, missing, reasons)
+ 
+ 
++def rule_duration(rule: Rule, facts: dict) -> tuple[int | None, bool]:
++    """(days, is_official) for THIS business. An official timeline that is conditional
++    (official_timeline_if) is used only when its condition is TRUE; if the condition is
++    FALSE or UNKNOWN we fall back to the labelled estimate (possibly None = unknown)."""
++    if rule.official_timeline_days is not None:
++        if rule.official_timeline_if is None or evaluate_condition(rule.official_timeline_if, facts)[0] is True:
++            return rule.official_timeline_days, True
++    return rule.estimate_days, False
++
++
+ @dataclass
+ class RuleResult:
+     rule: Rule
+     status: Status
+     missing: list[str] = field(default_factory=list)
+     reasons: list[str] = field(default_factory=list)
++    days: int | None = None
++    days_official: bool = False
++
++    @property
++    def duration(self) -> tuple[int | None, bool]:
++        return self.days, self.days_official
+ 
+     def to_dict(self) -> dict:
+         r = self.rule
+-        days, official = r.duration
++        days, official = self.days, self.days_official
+         return {
+             "id": r.id, "name": r.name, "authority": r.authority, "layer": r.layer,
+             "mandatory": r.mandatory, "status": self.status.value, "missing_facts": self.missing,
+@@ -121,9 +137,8 @@
+     for rule in book.rules_for(sector):
+         value, missing, reasons = evaluate_condition(rule.applies_if, data)
+         st = Status.APPLIES if value is True else Status.NOT_APPLICABLE if value is False else Status.NEED_INFO
+-        results.append(RuleResult(rule, st, sorted(missing), reasons))
+-    if facts.sector is None and "sector" not in [f for r in results for f in r.missing]:
+-        pass
++        days, official = rule_duration(rule, data)
++        results.append(RuleResult(rule, st, sorted(missing), reasons, days, official))
+     return Evaluation(results, status, name, notice)
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/rules/loader.py clearpath-pkg/clearpath/backend/app/rules/loader.py
+--- a/backend/app/rules/loader.py	2026-11-17 15:58:57.834459171 +0000
++++ b/backend/app/rules/loader.py	2026-11-17 16:27:00.707773081 +0000
+@@ -7,7 +7,8 @@
+ from functools import lru_cache
+ from pathlib import Path
+ import yaml
+-from .models import Rule, Scheme, Sector
++from .models import Node, Rule, Scheme, Sector
++from ..schemas.facts import BusinessFacts
+ from .. import config
+ 
+ 
+@@ -49,10 +50,15 @@
+         if dupes:
+             raise RuleBookError(f"Duplicate rule ids: {sorted(dupes)}")
+         known = set(ids)
++        fields = set(BusinessFacts.model_fields)
+         for r in self.all_rules():
+             for d in r.depends_on:
+                 if d not in known:
+                     raise RuleBookError(f"{r.id} depends on unknown rule {d}")
++            for cond in (r.applies_if, r.official_timeline_if):
++                bad = _facts_in(cond) - fields
++                if bad:
++                    raise RuleBookError(f"{r.id} uses unknown fact(s) {sorted(bad)}")
+ 
+     def all_rules(self) -> list[Rule]:
+         return self.horizontal + [r for rules in self.sector_rules.values() for r in rules]
+@@ -71,6 +77,14 @@
+         return next((r for r in self.all_rules() if r.id == rule_id), None)
+ 
+ 
++def _facts_in(node: Node | None) -> set[str]:
++    if node is None:
++        return set()
++    if node.fact is not None:
++        return {node.fact}
++    return set().union(*(_facts_in(c) for c in (node.all or node.any)))
++
++
+ @lru_cache(maxsize=1)
+ def default_rulebook() -> RuleBook:
+     return RuleBook(config.DATA_DIR, config.STRICT_VERIFIED)
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/rules/models.py clearpath-pkg/clearpath/backend/app/rules/models.py
+--- a/backend/app/rules/models.py	2026-11-17 15:58:57.834365876 +0000
++++ b/backend/app/rules/models.py	2026-11-17 16:27:00.707741960 +0000
+@@ -43,6 +43,10 @@
+     depends_basis: str = ""
+     documents: list[str] = Field(default_factory=list)
+     official_timeline_days: int | None = None
++    # Optional: the official timeline holds only when this condition is TRUE for the
++    # business (e.g. MPCB 30 days only for Green category up to Rs 100 crore).
++    # Otherwise the estimate (or "unknown") is used. Evaluated by the engine.
++    official_timeline_if: Node | None = None
+     timeline_note: str = ""
+     estimate_days: int | None = None
+     estimate_note: str = ""
+@@ -55,8 +59,8 @@
+ 
+     @property
+     def duration(self) -> tuple[int | None, bool]:
+-        """(days, is_official). Official timelines win; otherwise a labelled estimate."""
+-        if self.official_timeline_days is not None:
++        """(days, is_official) ignoring business facts. Prefer engine.rule_duration(rule, facts)."""
++        if self.official_timeline_days is not None and self.official_timeline_if is None:
+             return self.official_timeline_days, True
+         return self.estimate_days, False
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/app/schemas/facts.py clearpath-pkg/clearpath/backend/app/schemas/facts.py
+--- a/backend/app/schemas/facts.py	2026-11-17 15:58:57.833441248 +0000
++++ b/backend/app/schemas/facts.py	2026-11-17 16:27:00.707527749 +0000
+@@ -8,9 +8,23 @@
+ from typing import Literal
+ from pydantic import BaseModel, Field
+ 
++# FSSAI "Kind of Business" groups used by the rule book (FoSCoS eligibility chart, updated 01.04.2026).
++FoodCategory = Literal[
++    "general_manufacturing",          # bakery, snacks, sweets, spices, beverages ...
++    "grain_milling",                  # grain / cereal / pulse milling: State licence at any turnover
++    "dairy_processing",
++    "meat_processing",
++    "food_service",                   # tiffin, catering, cloud kitchen
++    "proprietary_food_supplements",   # proprietary food, health supplements, nutraceuticals: Central licence
++    "eou_exporter",                   # 100% export-oriented unit: Central licence
++]
++# CPCB categories (Blue = essential environmental services, added 2025).
++PollutionCategory = Literal["white", "green", "orange", "red", "blue"]
++
+ 
+ class BusinessFacts(BaseModel):
+     sector: str | None = Field(default=None, description="Key from the sector registry, e.g. food_processing")
++    food_category: FoodCategory | None = Field(default=None, description="FSSAI kind of business (food sector only)")
+     state: str = "Maharashtra"
+     city: str | None = None
+     premises_type: Literal["home", "rented", "owned", "industrial"] | None = None
+@@ -19,15 +33,22 @@
+     stage: Literal["planning", "operating"] | None = None
+     supply_type: Literal["goods", "services"] | None = None
+     uses_power: bool | None = Field(default=None, description="Uses powered machinery in production")
++    pollution_category: PollutionCategory | None = Field(default=None, description="CPCB/MPCB pollution category of the activity")
++    capital_investment_crore: float | None = Field(default=None, description="Capital investment (land, building, machinery) in Rs crore")
+     sells_packaged: bool | None = Field(default=None, description="Sells pre-packaged, labelled products")
+     interstate_sales: bool | None = Field(default=None, description="Sells goods to buyers in other states")
+     sells_on_marketplace: bool | None = Field(default=None, description="Sells through Amazon/Flipkart/Swiggy/Zomato etc.")
+-    exports_food: bool | None = Field(default=None, description="Exports food products abroad")
++    exports_food: bool | None = Field(default=None, description="Manufactures food for export (FSSAI 'exporter-manufacturer')")
+ 
+ 
+ # Human-readable labels and the follow-up question asked when a fact is missing.
++# The ORDER of this dict is the order in which questions are asked.
+ FACT_INFO: dict[str, dict] = {
+     "sector": {"label": "Sector", "question": "Which sector best describes the business?"},
++    "food_category": {"label": "Kind of food business",
++                      "question": "What kind of food business is it: general manufacturing (bakery, snacks, spices), grain/pulse milling, dairy, meat, food service (tiffin/catering), proprietary food or health supplements, or a 100% export-oriented unit?",
++                      "options": ["general_manufacturing", "grain_milling", "dairy_processing", "meat_processing",
++                                  "food_service", "proprietary_food_supplements", "eou_exporter"]},
+     "city": {"label": "City", "question": "Which city or municipal area is the business in?"},
+     "premises_type": {"label": "Premises", "question": "Where will you work from: home, a rented shop, an owned shop, or an industrial unit?",
+                       "options": ["home", "rented", "owned", "industrial"]},
+@@ -36,8 +57,13 @@
+     "stage": {"label": "Stage", "question": "Are you still planning, or already operating?", "options": ["planning", "operating"]},
+     "supply_type": {"label": "Supplies", "question": "Do you mainly sell goods or services?", "options": ["goods", "services"]},
+     "uses_power": {"label": "Powered machinery", "question": "Do you use powered machines (ovens, mixers, packing machines) in production?"},
++    "pollution_category": {"label": "Pollution category",
++                           "question": "Which CPCB/MPCB pollution category is your activity in: white, green, orange, red or blue? (Look it up in the MPCB category list.)",
++                           "options": ["white", "green", "orange", "red", "blue"]},
++    "capital_investment_crore": {"label": "Capital investment (Rs crore)",
++                                 "question": "What is your total capital investment (land, building, machinery), in Rs crore?"},
+     "sells_packaged": {"label": "Pre-packaged products", "question": "Will you sell sealed, labelled packets (not loose or made-to-order)?"},
+     "interstate_sales": {"label": "Sales to other states", "question": "Will you sell goods to buyers outside Maharashtra?"},
+     "sells_on_marketplace": {"label": "Online marketplaces", "question": "Will you sell through Amazon, Flipkart, Swiggy, Zomato or similar platforms?"},
+-    "exports_food": {"label": "Exports", "question": "Will you export food products outside India?"},
++    "exports_food": {"label": "Exports", "question": "Will you manufacture food for export outside India?"},
+ }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/tests/test_engine.py clearpath-pkg/clearpath/backend/tests/test_engine.py
+--- a/backend/tests/test_engine.py	2026-11-17 15:58:57.838094328 +0000
++++ b/backend/tests/test_engine.py	2026-11-17 16:27:00.711145950 +0000
+@@ -3,7 +3,7 @@
+ from app.rules.models import Node
+ from app.schemas.facts import BusinessFacts
+ 
+-FULL = dict(sector="food_processing", city="Pune", premises_type="home", annual_turnover_lakh=8, employees=0,
++FULL = dict(sector="food_processing", food_category="general_manufacturing", city="Pune", premises_type="home", annual_turnover_lakh=8, employees=0,
+             stage="planning", supply_type="goods", uses_power=False, sells_packaged=False, interstate_sales=False,
+             sells_on_marketplace=False, exports_food=False)
+ 
+@@ -51,14 +51,14 @@
+ 
+ 
+ def test_factory_threshold_osh_code():
+-    base = {**FULL, "premises_type": "industrial", "uses_power": True}
++    base = {**FULL, "premises_type": "industrial", "uses_power": True, "pollution_category": "green"}
+     assert "FACTORY_LICENCE" not in ids(evaluate(BusinessFacts(**{**base, "employees": 15})), Status.APPLIES)
+     assert "FACTORY_LICENCE" in ids(evaluate(BusinessFacts(**{**base, "employees": 20})), Status.APPLIES)
+     assert "FACTORY_LICENCE" not in ids(evaluate(BusinessFacts(**{**base, "uses_power": False, "employees": 30})), Status.APPLIES)
+ 
+ 
+ def test_uncovered_sector_shows_horizontal_with_notice():
+-    ev = evaluate(BusinessFacts(**{**FULL, "sector": "textiles", "premises_type": "rented", "employees": 3}))
++    ev = evaluate(BusinessFacts(**{**FULL, "sector": "textiles", "food_category": None, "premises_type": "rented", "employees": 3}))
+     assert ev.sector_status == "rules_not_yet_added" and "not yet added" in ev.notice
+     assert not any(i.startswith("FSSAI") for i in ids(ev, Status.APPLIES))
+     assert "SHOPACT_INTIMATION" in ids(ev, Status.APPLIES)
+@@ -67,3 +67,81 @@
+ def test_unknown_sector_notice():
+     ev = evaluate(BusinessFacts(**{**FULL, "sector": None}))
+     assert ev.sector_status == "unknown" and ev.notice
++
++
++# ---- rule book fixes (Nov 2026 audit) ----
++
++def fssai(ev):
++    return {i for i in ids(ev, Status.APPLIES) if i.startswith("FSSAI")}
++
++
++def test_grain_milling_needs_state_licence_at_any_turnover():
++    for t in (5, 140, 9000):
++        ev = evaluate(BusinessFacts(**{**FULL, "food_category": "grain_milling", "annual_turnover_lakh": t}))
++        assert fssai(ev) == {"FSSAI_STATE"}, (t, fssai(ev))
++
++
++def test_supplements_and_eou_need_central_licence_at_any_turnover():
++    for cat in ("proprietary_food_supplements", "eou_exporter"):
++        ev = evaluate(BusinessFacts(**{**FULL, "food_category": cat, "annual_turnover_lakh": 5}))
++        assert fssai(ev) == {"FSSAI_CENTRAL"}, (cat, fssai(ev))
++
++
++def test_fssai_tiers_are_mutually_exclusive_for_exporters():
++    ev = evaluate(BusinessFacts(**{**FULL, "exports_food": True, "annual_turnover_lakh": 8}))
++    assert fssai(ev) == {"FSSAI_CENTRAL"}
++
++
++def test_unknown_food_category_asks():
++    ev = evaluate(BusinessFacts(**{**FULL, "food_category": None}))
++    assert "food_category" in ev.missing_facts and not fssai(ev)
++
++
++def test_mpcb_by_pollution_category():
++    base = {**FULL, "premises_type": "industrial"}
++    white = ids(evaluate(BusinessFacts(**{**base, "pollution_category": "white"})), Status.APPLIES)
++    assert "MPCB_WHITE_INTIMATION" in white and not {"MPCB_CTE", "MPCB_CTO"} & white
++    for cat in ("green", "orange", "red", "blue"):
++        got = ids(evaluate(BusinessFacts(**{**base, "pollution_category": cat})), Status.APPLIES)
++        assert {"MPCB_CTE", "MPCB_CTO"} <= got, cat
++    ev = evaluate(BusinessFacts(**{**base, "pollution_category": None}))
++    assert "MPCB_CTE" in ids(ev, Status.NEED_INFO) and "pollution_category" in ev.missing_facts
++
++
++def test_mpcb_official_30_days_only_for_green_up_to_100_crore():
++    base = {**FULL, "premises_type": "industrial", "pollution_category": "green"}
++    cte = lambda f: next(r for r in evaluate(BusinessFacts(**f)).results if r.rule.id == "MPCB_CTE")
++    assert cte({**base, "capital_investment_crore": 5}).duration == (30, True)
++    assert cte({**base, "capital_investment_crore": 150}).duration == (None, False)
++    assert cte({**base, "capital_investment_crore": None}).duration == (None, False)     # unknown -> not claimed official
++    assert cte({**base, "pollution_category": "orange", "capital_investment_crore": 5}).duration == (None, False)
++    assert all(not r.rule.verified for r in evaluate(BusinessFacts(**base)).results if r.rule.id.startswith("MPCB"))
++
++
++def test_osh_registration_replaces_shops_act_registration_at_10_workers():
++    for prem in ("home", "rented", "industrial"):
++        ev = evaluate(BusinessFacts(**{**FULL, "premises_type": prem, "employees": 12, "pollution_category": "green"}))
++        assert "OSH_ESTABLISHMENT_REG" in ids(ev, Status.APPLIES) and "SHOPACT_INTIMATION" not in ids(ev, Status.APPLIES)
++    ev = evaluate(BusinessFacts(**{**FULL, "premises_type": "home", "employees": 3}))
++    assert "SHOPACT_INTIMATION" in ids(ev, Status.APPLIES)            # no premises filter any more
++
++
++def test_udyam_does_not_wait_for_gst():
++    from app.rules.loader import default_rulebook
++    assert default_rulebook().get("UDYAM_REG").depends_on == []
++
++
++def test_factory_needs_a_manufacturing_sector():
++    base = {**FULL, "premises_type": "rented", "uses_power": True, "employees": 25}
++    assert "FACTORY_LICENCE" in ids(evaluate(BusinessFacts(**base)), Status.APPLIES)
++    it = {**base, "sector": "it_services", "food_category": None, "supply_type": "services"}
++    assert "FACTORY_LICENCE" not in ids(evaluate(BusinessFacts(**it)), Status.APPLIES)
++
++
++def test_profile_warnings():
++    from app.rules.consistency import profile_warnings
++    codes = lambda **kw: {w["code"] for w in profile_warnings(BusinessFacts(**{**FULL, **kw}))}
++    assert codes() == set()
++    assert "home_many_workers" in codes(premises_type="home", employees=25)
++    assert "high_turnover_no_power" in codes(uses_power=False, annual_turnover_lakh=600)
++    assert "services_but_packaged" in codes(supply_type="services", sells_packaged=True)
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/tests/test_planner.py clearpath-pkg/clearpath/backend/tests/test_planner.py
+--- a/backend/tests/test_planner.py	2026-11-17 15:58:57.838203060 +0000
++++ b/backend/tests/test_planner.py	2026-11-17 16:27:00.710855907 +0000
+@@ -26,9 +26,10 @@
+         parallel_levels(build_graph({"A": ["B"], "B": ["A"]}))
+ 
+ 
+-FACTORY = BusinessFacts(sector="food_processing", city="Pune", premises_type="industrial", annual_turnover_lakh=400,
+-                        employees=25, stage="planning", supply_type="goods", uses_power=True, sells_packaged=True,
+-                        interstate_sales=True, sells_on_marketplace=False, exports_food=False)
++FACTORY = BusinessFacts(sector="food_processing", food_category="general_manufacturing", city="Pune",
++                        premises_type="industrial", annual_turnover_lakh=400, employees=25, stage="planning",
++                        supply_type="goods", uses_power=True, pollution_category="green", capital_investment_crore=3,
++                        sells_packaged=True, interstate_sales=True, sells_on_marketplace=False, exports_food=False)
+ 
+ 
+ def test_factory_plan_uses_official_mpcb_timelines():
+@@ -40,10 +41,29 @@
+ 
+ 
+ def test_whatif_home_to_rented_shop():
+-    home = BusinessFacts(sector="food_processing", city="Pune", premises_type="home", annual_turnover_lakh=8, employees=0,
++    home = BusinessFacts(sector="food_processing", food_category="general_manufacturing", city="Pune", premises_type="home", annual_turnover_lakh=8, employees=0,
+                          stage="planning", supply_type="goods", uses_power=False, sells_packaged=False,
+                          interstate_sales=False, sells_on_marketplace=False, exports_food=False)
+     w = what_if(home, {"premises_type": "rented", "employees": 2})
+     appeared = {c["id"] for c in w["appeared"]}
+     assert {"PMC_TRADE_LICENCE", "SHOPACT_INTIMATION", "PROF_TAX_PTRC"} <= appeared
+     assert w["days_after"] >= w["days_before"]
++
++
++def test_readiness_score_components():
++    from app.planner.readiness import calculate_readiness
++    p = make_plan(FACTORY)
++    r0 = calculate_readiness(p)                                   # no document check yet
++    assert r0["components"]["facts"]["value"] == 1.0 and r0["components"]["documents"]["value"] == 0
++    assert r0["score"] == 65                                     # 0.40*1 + 0.35*0 + 0.25*1
++    docs = [{"doc_type": d, "filename": f"{d}.pdf"} for d in p["documents_required"]]
++    clean = calculate_readiness(p, {"uploaded": docs, "findings": [], "missing": []})
++    assert clean["score"] == 100
++    bad = calculate_readiness(p, {"uploaded": docs, "missing": [],
++                                  "findings": [{"kind": "address_mismatch", "severity": "high", "doc_types": ["premises_proof"]}]})
++    assert bad["score"] < 100 and "premises_proof" in bad["components"]["documents"]["flagged"]
++
++
++def test_plan_includes_profile_warnings():
++    p = make_plan(FACTORY.model_copy(update={"premises_type": "home"}))
++    assert any(w["code"] == "home_many_workers" for w in p["warnings"])
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/backend/tests/test_redactor.py clearpath-pkg/clearpath/backend/tests/test_redactor.py
+--- a/backend/tests/test_redactor.py	2026-11-17 15:58:57.838250950 +0000
++++ b/backend/tests/test_redactor.py	2026-11-17 16:27:00.710912910 +0000
+@@ -28,3 +28,16 @@
+         for part in ["Sneha", "Kulkarni", "Rohan", "Patil", "Priya", "Shah"]:
+             assert part not in r.text, (text, r.text)
+     assert "from Pune" in redact("I'm Priya Shah from Pune").text
++
++
++def test_amounts_are_not_masked_as_account_numbers():
++    for text in ["Turnover Rs 150000000 per year", "Turnover of \u20b9 200000000 per year", "investing 1000000000 in machinery"]:
++        r = redact(text)
++        assert r.text == text and not r.items, (text, r.text)
++
++
++def test_account_numbers_after_a_cue_are_masked():
++    for text, value in [("Account 123456789012", "123456789012"), ("a/c no: 987654321098", "987654321098"),
++                        ("bank account number 12345678901", "12345678901")]:
++        r = redact(text)
++        assert value not in r.text and "[ACCOUNT_1]" in r.text, (text, r.text)
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/data/rules/horizontal/common.yaml clearpath-pkg/clearpath/data/rules/horizontal/common.yaml
+--- a/data/rules/horizontal/common.yaml	2026-11-17 15:58:57.831886489 +0000
++++ b/data/rules/horizontal/common.yaml	2026-11-17 16:27:00.706612388 +0000
+@@ -43,9 +43,8 @@
+     applies_if:
+       all:
+         - {fact: annual_turnover_lakh, op: lte, value: 50000}
+-    why: "Free, online, self-declared MSME registration; needed for MSME schemes and priority lending. Recommended, not mandatory."
+-    depends_on: [GST_REG]
+-    depends_basis: "Udyam asks for the GSTIN where GST registration is required."
++    why: "Free, online, self-declared MSME registration with PAN and Aadhaar; needed for MSME schemes and priority lending. Recommended, not mandatory. A GSTIN is asked for only where GST registration is itself required, so Udyam does not wait for GST."
++    depends_on: []
+     documents: [aadhaar_number, pan_card, bank_proof]
+     official_timeline_days: null
+     estimate_days: 1
+@@ -54,8 +53,8 @@
+     last_checked: 2026-11-17
+     verified: false
+ 
+-  - id: SHOPACT_REG
+-    name: Shops & Establishments registration (Maharashtra)
++  - id: OSH_ESTABLISHMENT_REG
++    name: Establishment registration (OSH Code 2020, 10+ workers)
+     authority: Labour Department, Govt of Maharashtra
+     layer: horizontal
+     sector: all
+@@ -63,14 +62,14 @@
+     applies_if:
+       all:
+         - {fact: employees, op: gte, value: 10}
+-        - {fact: premises_type, op: in, value: [rented, owned]}
+-    why: "Shops/establishments employing 10 or more workers must register under the Maharashtra Shops and Establishments Act, 2017."
++    why: "Under the Occupational Safety, Health and Working Conditions Code 2020 (in force 21 Nov 2025) establishments with 10 or more workers register under the Code. Maharashtra clarified on 30 Apr 2026 that these establishments no longer register separately under section 6 of the Shops and Establishments Act 2017."
+     depends_on: []
+-    documents: [identity_proof, premises_proof, photo]
++    documents: [identity_proof, premises_proof, photo, employee_list]
+     official_timeline_days: null
+     estimate_days: 7
+     fee_inr: null
+-    source: "https://www.indiacode.nic.in/bitstream/123456789/19710/1/shops_and_establishments.pdf"
++    source: "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2025/nov/doc20251122702801.pdf"
++    source_note: "10-worker registration threshold: PIB explainer on the OSH Code (22 Nov 2025). Maharashtra's 30 Apr 2026 clarification seen via SCC Online (https://www.scconline.com/blog/post/2026/05/02/maharashtra-govt-clarifies-establishment-registration-explained/); confirm the state order."
+     last_checked: 2026-11-17
+     verified: false
+ 
+@@ -84,16 +83,17 @@
+       all:
+         - {fact: employees, op: gte, value: 1}
+         - {fact: employees, op: lt, value: 10}
+-        - {fact: premises_type, op: in, value: [rented, owned]}
+-    why: "Establishments with fewer than 10 workers file an online intimation instead of full registration."
++    why: "Section 7, Maharashtra Shops and Establishments Act 2017: an employer with fewer than 10 workers gives an online intimation of commencement within 60 days of starting business. Applies whatever the premises."
+     depends_on: []
+     documents: [identity_proof, premises_proof]
+     official_timeline_days: null
+     estimate_days: 1
++    estimate_note: "Online intimation; the Act's 60 days is the deadline for filing it, not a processing time."
+     fee_inr: 0
+     source: "https://www.indiacode.nic.in/bitstream/123456789/19710/1/shops_and_establishments.pdf"
++    source_note: "Sections 6 and 7 read on India Code (Maharashtra Act LXI of 2017). Businesses with no workers at all are not flagged; confirm."
+     last_checked: 2026-11-17
+-    verified: false
++    verified: true
+ 
+   - id: PROF_TAX_PTEC
+     name: Professional Tax enrolment (PTEC)
+@@ -181,15 +181,22 @@
+     applies_if:
+       all:
+         - {fact: premises_type, op: eq, value: industrial}
+-    why: "Manufacturing units on industrial premises need pollution consent before setting up. Timeline assumes Green category, capital investment up to Rs 100 crore."
++        - {fact: pollution_category, op: in, value: [green, orange, red, blue]}
++    why: "Industries in the Green, Orange, Red or Blue category (CPCB categorisation) need consent before setting up. White category units are exempt and only inform the Board. The prototype checks this for industrial premises only."
+     depends_on: []
+     documents: [premises_proof, layout_plan, machinery_list, project_report]
+     official_timeline_days: 30
+-    timeline_note: "MPCB notified services: Green category, up to Rs 100 crore, 30 days."
++    official_timeline_if:
++      all:
++        - {fact: pollution_category, op: eq, value: green}
++        - {fact: capital_investment_crore, op: lte, value: 100}
++    estimate_days: null
++    timeline_note: "MPCB notified services: 30 days for Green category up to Rs 100 crore capital investment. Other categories or larger units: timeline not encoded yet, check MPCB's notified services."
+     fee_inr: null
+     source: "https://mpcb.gov.in/en/node/6866"
++    source_note: "30-day timeline read on MPCB's notified-services page. Applicability by CPCB category taken from secondary summaries of the CPCB directions; needs official check."
+     last_checked: 2026-11-17
+-    verified: true
++    verified: false
+ 
+   - id: MPCB_CTO
+     name: MPCB Consent to Operate
+@@ -200,16 +207,44 @@
+     applies_if:
+       all:
+         - {fact: premises_type, op: eq, value: industrial}
+-    why: "After establishment, the unit needs consent to start operating."
++        - {fact: pollution_category, op: in, value: [green, orange, red, blue]}
++    why: "After establishment, a Green/Orange/Red/Blue category unit needs consent to start operating."
+     depends_on: [MPCB_CTE, FACTORY_LICENCE]
+     depends_basis: "CTO follows CTE (official); after factory licence is an estimate of usual order."
+     documents: [mpcb_cte_certificate, premises_proof]
+     official_timeline_days: 30
+-    timeline_note: "MPCB notified services: first-time CTO, Green category, up to Rs 100 crore, 30 days."
++    official_timeline_if:
++      all:
++        - {fact: pollution_category, op: eq, value: green}
++        - {fact: capital_investment_crore, op: lte, value: 100}
++    estimate_days: null
++    timeline_note: "MPCB notified services: first-time CTO, Green category up to Rs 100 crore, 30 days. Other cases: not encoded yet."
+     fee_inr: null
+     source: "https://mpcb.gov.in/en/node/6866"
++    source_note: "Same basis as MPCB_CTE; needs official check."
+     last_checked: 2026-11-17
+-    verified: true
++    verified: false
++
++  - id: MPCB_WHITE_INTIMATION
++    name: MPCB intimation (White category, no consent needed)
++    authority: Maharashtra Pollution Control Board
++    layer: horizontal
++    sector: all
++    mandatory: true
++    applies_if:
++      all:
++        - {fact: premises_type, op: eq, value: industrial}
++        - {fact: pollution_category, op: eq, value: white}
++    why: "White category activities are exempt from Consent to Establish and Consent to Operate; the unit informs the Board instead."
++    depends_on: []
++    documents: [premises_proof]
++    official_timeline_days: null
++    estimate_days: 1
++    fee_inr: null
++    source: "https://mpcb.gov.in/en/node/6866"
++    source_note: "White-category exemption from CPCB directions via secondary summaries; needs official check."
++    last_checked: 2026-11-17
++    verified: false
+ 
+   - id: FACTORY_LICENCE
+     name: Factory registration & licence (OSH Code 2020)
+@@ -218,24 +253,26 @@
+     sector: all
+     mandatory: true
+     applies_if:
+-      any:
+-        - all:
+-            - {fact: uses_power, op: eq, value: true}
+-            - {fact: employees, op: gte, value: 20}
+-        - all:
+-            - {fact: uses_power, op: eq, value: false}
+-            - {fact: employees, op: gte, value: 40}
+-    why: "Under the OSH Code 2020 (in force 21 Nov 2025) a factory is 20+ workers with power or 40+ without (was 10/20 under the Factories Act 1948)."
++      all:
++        - {fact: sector, op: in, value: [food_processing, textiles, engineering, pharma, printing, furniture]}
++        - any:
++            - all:
++                - {fact: uses_power, op: eq, value: true}
++                - {fact: employees, op: gte, value: 20}
++            - all:
++                - {fact: uses_power, op: eq, value: false}
++                - {fact: employees, op: gte, value: 40}
++    why: "A factory licence is needed where a manufacturing process is carried on with 20+ workers using power, or 40+ without (OSH Code 2020, in force 21 Nov 2025; was 10/20 under the Factories Act 1948). The prototype treats the manufacturing sectors in the registry as carrying on a manufacturing process."
+     depends_on: [MPCB_CTE]
+     depends_basis: "estimate: usual order"
+     documents: [layout_plan, machinery_list, premises_proof, identity_proof]
+     official_timeline_days: null
+     estimate_days: 30
+     fee_inr: null
+-    source: "https://www.taxmann.com/post/blog/osh-code-applicability-establishment-factory-thresholds/"
+-    source_note: "Secondary summary; confirm on the OSH Code / Maharashtra DISH page."
++    source: "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2025/nov/doc20251122702801.pdf"
++    source_note: "PIB explainer on the OSH Code (22 Nov 2025): licence threshold raised from 10 to 20 workers with power and from 20 to 40 without. Commencement: Ministry of Labour press release of 21 Nov 2025 (https://labour.gov.in/sites/default/files/pib2192463.pdf)."
+     last_checked: 2026-11-17
+-    verified: false
++    verified: true
+ 
+   - id: FIRE_NOC
+     name: Fire NOC
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/data/rules/sectors/food_processing.yaml clearpath-pkg/clearpath/data/rules/sectors/food_processing.yaml
+--- a/data/rules/sectors/food_processing.yaml	2026-11-17 15:58:57.832041099 +0000
++++ b/data/rules/sectors/food_processing.yaml	2026-11-17 16:27:00.706674021 +0000
+@@ -1,4 +1,6 @@
+ # LAYER 2: food processing in depth. Evaluated only when sector = food_processing.
++# Source for all three rules: FoSCoS "Kind of Business" eligibility chart, updated 01.04.2026.
++# The three FSSAI tiers are mutually exclusive: a business holds one of them.
+ snapshot_date: 2026-11-17
+ rules:
+   - id: FSSAI_BASIC
+@@ -10,17 +12,19 @@
+     applies_if:
+       all:
+         - {fact: annual_turnover_lakh, op: lte, value: 150}
+-    why: "Food businesses with turnover up to Rs 1.5 crore need basic registration (limits revised from 1 April 2026)."
++        - {fact: food_category, op: in, value: [general_manufacturing, dairy_processing, meat_processing, food_service]}
++        - {fact: exports_food, op: eq, value: false}
++    why: "Turnover up to Rs 1.5 crore needs basic registration (limits revised from 1 April 2026). Not available to grain milling, proprietary food/health supplements, 100% EOUs or exporter-manufacturers."
+     depends_on: []
+     documents: [photo, identity_proof, premises_proof]
+     official_timeline_days: null
+     estimate_days: 7
+     fee_inr: 100
+-    fee_note: "per year (to confirm on FoSCoS)"
+-    source: "https://foscos.fssai.gov.in/"
+-    source_note: "FSS (Licensing and Registration) Amendment Regulations, 2026, effective 1 Apr 2026 -- via secondary summary."
++    fee_note: "Rs 100 per the FoSCoS chart"
++    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
++    source_note: "FoSCoS Kind of Business eligibility chart, updated 01.04.2026, pp. 1-3. Food-service (tiffin/catering) assumed to follow the same turnover tiers; confirm."
+     last_checked: 2026-11-17
+-    verified: false
++    verified: true
+ 
+   - id: FSSAI_STATE
+     name: FSSAI state licence
+@@ -29,20 +33,26 @@
+     sector: food_processing
+     mandatory: true
+     applies_if:
+-      all:
+-        - {fact: annual_turnover_lakh, op: gt, value: 150}
+-        - {fact: annual_turnover_lakh, op: lte, value: 5000}
+-    why: "Turnover above Rs 1.5 crore up to Rs 50 crore needs a state licence (limits revised from 1 April 2026)."
++      any:
++        - all:
++            - {fact: annual_turnover_lakh, op: gt, value: 150}
++            - {fact: annual_turnover_lakh, op: lte, value: 5000}
++            - {fact: food_category, op: in, value: [general_manufacturing, dairy_processing, meat_processing, food_service]}
++            - {fact: exports_food, op: eq, value: false}
++        - all:
++            - {fact: food_category, op: eq, value: grain_milling}
++            - {fact: exports_food, op: eq, value: false}
++    why: "Turnover above Rs 1.5 crore up to Rs 50 crore needs a state licence. All grain, cereal and pulse milling units need a state licence whatever their turnover."
+     depends_on: [PMC_TRADE_LICENCE]
+     depends_basis: "estimate: municipal NOC/licence is usually asked with the application"
+     documents: [photo, identity_proof, premises_proof, layout_plan, machinery_list, water_test_report, food_safety_plan]
+     official_timeline_days: null
+     estimate_days: 60
+     fee_inr: null
+-    source: "https://foscos.fssai.gov.in/"
+-    source_note: "FSS (Licensing and Registration) Amendment Regulations, 2026 -- via secondary summary."
++    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
++    source_note: "FoSCoS chart, updated 01.04.2026, pp. 2-3: 'All Grains, Cereals, Pulses Milling units without any limit on turnover threshold' under State."
+     last_checked: 2026-11-17
+-    verified: false
++    verified: true
+ 
+   - id: FSSAI_CENTRAL
+     name: FSSAI central licence
+@@ -52,14 +62,19 @@
+     mandatory: true
+     applies_if:
+       any:
+-        - {fact: annual_turnover_lakh, op: gt, value: 5000}
++        - all:
++            - {fact: annual_turnover_lakh, op: gt, value: 5000}
++            - {fact: food_category, op: ne, value: grain_milling}
++        - {fact: food_category, op: in, value: [proprietary_food_supplements, eou_exporter]}
+         - {fact: exports_food, op: eq, value: true}
+-    why: "Turnover above Rs 50 crore, or food exporters, need a central licence."
++    why: "Turnover above Rs 50 crore needs a central licence. Proprietary food, health supplements and nutraceuticals, 100% export-oriented units and exporter-manufacturers need a central licence whatever their turnover."
+     depends_on: []
+     documents: [photo, identity_proof, premises_proof, layout_plan, machinery_list, water_test_report, food_safety_plan]
+     official_timeline_days: null
+     estimate_days: 60
+-    fee_inr: null
+-    source: "https://foscos.fssai.gov.in/"
++    fee_inr: 7500
++    fee_note: "Rs 7,500 per year per the FoSCoS chart"
++    source: "https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf"
++    source_note: "FoSCoS chart, updated 01.04.2026, pp. 3-4. The chart defines an exporter-manufacturer as one making food to the importing country's standards; confirm your export activity fits."
+     last_checked: 2026-11-17
+-    verified: false
++    verified: true
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/docs/failure_log.md clearpath-pkg/clearpath/docs/failure_log.md
+--- a/docs/failure_log.md	2026-11-17 15:58:57.830776571 +0000
++++ b/docs/failure_log.md	2026-11-17 16:27:00.705854981 +0000
+@@ -5,4 +5,16 @@
+ | Date | Where | Symptom | Root cause | Fix | Guard |
+ |---|---|---|---|---|---|
+ | 2026-11-17 | Redactor (privacy) | "My name is Sneha Kulkarni" became "My name is [NAME_1]ulkarni": most of the surname leaked to the AI | The name pattern ran case-insensitively, so the "K" of Kulkarni was matched as a middle initial and the match stopped there | Cue words stay case-insensitive; the name part is case-sensitive and an initial needs a dot ("R.") | `test_full_name_with_initial_is_removed_whole`; leak test now checks the surname too |
+-| | Evaluation run | (add failing cases from eval/results here) | | | |
++| 2026-11-17 | Evaluation (design) | The offline check reported 207/207 approvals correct | Ground truth was the engine's own output on the stated facts (circular): a wrong threshold could never show up | Hand-labelled `expected_approvals` per case from the statutory thresholds; runner scores against them | `eval/run_eval.py` never derives expected approvals from `make_plan` |
++| 2026-11-17 | Rule book, found by the new hand labels | Old rule book vs hand labels: **11 missed, 5 wrong** approvals across 13 of 30 cases (details below) | See the per-case rows | Rule book corrected (rows below) | `python eval/run_eval.py --offline`: 0 missed, 0 wrong on the corrected rule book |
++| 2026-11-17 | SHOPACT_INTIMATION (C02, C06, C10, C13, C23) | Home businesses and industrial units with 1–9 workers got no Shops Act intimation | Rule required rented/owned premises; section 7 of the 2017 Act has no premises condition | Premises filter removed | `test_osh_registration_replaces_shops_act_registration_at_10_workers` |
++| 2026-11-17 | 10+ worker registration (C05, C09, C14, C17, C20, C28) | Industrial units with 10+ workers got no establishment registration | Old SHOPACT_REG also required rented/owned premises; and since 30 Apr 2026 Maharashtra routes 10+ worker establishments to OSH Code registration | Replaced by `OSH_ESTABLISHMENT_REG` (10+ workers, any premises) | same test |
++| 2026-11-17 | FSSAI tiers (C08, C20) | Exporters got BOTH a central licence and a basic/state one | Tiers were not mutually exclusive; exporter-manufacturers need only the central licence | Basic/state now require `exports_food = false`; added FoSCoS 2026 kind-of-business rules (grain milling = state at any turnover; proprietary food, supplements, 100% EOU = central) | `test_fssai_tiers_are_mutually_exclusive_for_exporters`, `test_grain_milling_...`, `test_supplements_and_eou_...` |
++| 2026-11-17 | FSSAI / MPCB guessing (C24) | "Food factory, Rs 2 crore" got a state licence and MPCB consents without knowing the kind of food business or the pollution category | Rules decided on turnover / premises alone | FSSAI needs `food_category`; MPCB needs `pollution_category` (White = intimation only); otherwise the app asks | `test_unknown_food_category_asks`, `test_mpcb_by_pollution_category` |
++| 2026-11-17 | MPCB timeline | Every industrial unit was given the official 30-day timeline and the rules were marked verified | 30 days applies only to Green category up to Rs 100 crore; applicability by category was not on the official page we read | Conditional official timeline (`official_timeline_if`); otherwise "timeline unknown"; `verified: false` | `test_mpcb_official_30_days_only_for_green_up_to_100_crore` |
++| 2026-11-17 | Redactor (privacy) | Amounts of 9+ digits ("turnover Rs 150000000") were masked as [ACCOUNT_n], so the AI lost the turnover | Any 9–18 digit number was treated as a bank account | 9–18 digits masked only after an account cue; bare numbers only at 13–18 digits | `test_amounts_are_not_masked_as_account_numbers`, `test_account_numbers_after_a_cue_are_masked` |
++| | Evaluation run (AI) | (add failing cases from eval/results/results.md here after the full run) | | | |
++
++Honest limit of the new ground truth: the labels were written by the same team that wrote the rule book, on the same day.
++They catch threshold and logic errors (as above) but not a shared misreading of a law. An outside reviewer
++(e.g. a CA or a DIC officer) checking `expected_approvals` would make the evaluation independent.
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/docs/sources.md clearpath-pkg/clearpath/docs/sources.md
+--- a/docs/sources.md	2026-11-17 15:58:57.829093056 +0000
++++ b/docs/sources.md	2026-11-17 16:27:00.705607953 +0000
+@@ -2,12 +2,15 @@
+ 
+ | Rule | What was checked | Source | Status |
+ |---|---|---|---|
+-| MPCB_CTE, MPCB_CTO | Time limits: Green category up to Rs 100 crore = 30 days (CTE) and 30 days (first CTO) | https://mpcb.gov.in/en/node/6866 (MPCB notified services) | Verified on official page |
+-| FSSAI_BASIC / STATE / CENTRAL | New turnover limits from 1 Apr 2026: basic up to Rs 1.5 crore; state Rs 1.5–50 crore; central above Rs 50 crore (FSS Licensing & Registration Amendment Regulations 2026, notified 10 Mar 2026) | https://ssrana.in/articles/fssai-raises-turnover-limits-for-food-business-registration-and-licensing/ (secondary) → confirm on https://foscos.fssai.gov.in/ | Needs official check |
+-| FACTORY_LICENCE | OSH Code 2020 in force 21 Nov 2025; factory = 20+ workers with power / 40+ without | https://www.taxmann.com/post/blog/osh-code-applicability-establishment-factory-thresholds/ (secondary) | Needs official check |
++| FSSAI_BASIC / STATE / CENTRAL | Turnover tiers from 1 Apr 2026 (registration up to Rs 1.5 crore, state Rs 1.5–50 crore, central above Rs 50 crore); grain/cereal/pulse milling = state licence at any turnover; proprietary food, health supplements/nutraceuticals, 100% EOU, exporter-manufacturer = central licence at any turnover; fees Rs 100 (registration), Rs 7,500/yr (central) | FoSCoS Kind of Business eligibility chart, updated 01.04.2026, pp. 1–4: https://foscos.fssai.gov.in/assets/docs/Revised_2ndApril2026KindofBusinessEligibility.pdf | Verified on official page (food-service tiers assumed the same; confirm) |
++| SHOPACT_INTIMATION | Section 7: employer with fewer than 10 workers gives an intimation within 60 days of commencement; section 6: 10+ workers register | Maharashtra Act LXI of 2017 on India Code: https://www.indiacode.nic.in/bitstream/123456789/19710/1/shops_and_establishments.pdf (the URL spelling "establishments" is correct; "eastablishments" does not exist) | Verified on official page |
++| OSH_ESTABLISHMENT_REG | 10+ workers register under the OSH Code; Maharashtra clarified on 30 Apr 2026 that they no longer register separately under the Shops Act | Threshold: PIB explainer on the OSH Code, 22 Nov 2025: https://static.pib.gov.in/WriteReadData/specificdocs/documents/2025/nov/doc20251122702801.pdf. State clarification via SCC Online: https://www.scconline.com/blog/post/2026/05/02/maharashtra-govt-clarifies-establishment-registration-explained/ | Needs the state order itself |
++| FACTORY_LICENCE | Licence threshold raised from 10 to 20 workers with power and from 20 to 40 without; codes in force 21 Nov 2025 | PIB explainer (above) and Ministry of Labour press release of 21 Nov 2025: https://labour.gov.in/sites/default/files/pib2192463.pdf | Verified on official page |
++| MPCB_CTE, MPCB_CTO, MPCB_WHITE_INTIMATION | Time limits: Green category up to Rs 100 crore = 30 days (CTE) and 30 days (first CTO). White category exempt from consent; Blue category added by CPCB in 2025 | Timelines: https://mpcb.gov.in/en/node/6866 (official). Categories: secondary summaries of the CPCB directions, e.g. https://lexplosion.in/cpcb-revises-classification-of-industrial-sectors-into-red-orange-green-and-white-categories-introduces-a-new-blue-category-to-distinguish-the-essential-environmental-services/ | Timeline official; applicability needs official check |
+ | GST_REG | Maharashtra threshold FY 2026-27: Rs 40 lakh goods, Rs 20 lakh services | https://support.taxaj.com/portal/en/kb/articles/gst-registration-threshold-limits-state-wise-fy-2026-27 (secondary) → confirm on https://www.gst.gov.in/ | Needs official check |
+-| SHOPACT_REG / INTIMATION | Maharashtra Shops & Establishments Act 2017: registration at 10+ workers, intimation below 10 | https://www.indiacode.nic.in/bitstream/123456789/19710/1/shops_and_establishments.pdf | Needs reading of the Act |
+-| UDYAM_REG | Free online self-declared MSME registration; GSTIN where applicable | https://udyamregistration.gov.in/ | Needs official check |
++| UDYAM_REG | Free online self-declared MSME registration on PAN and Aadhaar; no dependency on GST registration | https://udyamregistration.gov.in/ | Needs official check |
+ | Others (PTEC/PTRC, ESIC, EPF, Fire NOC, PMC licence, Legal Metrology), schemes | Conditions from general knowledge of the law | Official portals listed in the YAML | Needs official check |
+ 
++5 of 18 rules are verified on an official page (FSSAI x3, SHOPACT_INTIMATION, FACTORY_LICENCE).
++
+ Rule for the team: a rule may be marked `verified: true` only after a person reads the condition on the official page and records the date.
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/eval/cases/cases.yaml clearpath-pkg/clearpath/eval/cases/cases.yaml
+--- a/eval/cases/cases.yaml	2026-11-17 15:58:57.838866171 +0000
++++ b/eval/cases/cases.yaml	2026-11-17 16:27:00.711757006 +0000
+@@ -1,102 +1,141 @@
+-# 30 made-up evaluation cases. `truth` = the facts actually stated in the text
+-# (null/absent = not stated, so the correct behaviour is to ASK).
+-# Expected approvals are computed from `truth` with the sourced rule book, so
+-# ClearPath is scored on extraction + engine end to end, and the chatbot on its answer.
+-# `planted` = fake personal IDs placed in the text to measure the leak rate.
++# 30 made-up evaluation cases.
++# text                 what the user types.
++# truth                the facts actually stated in the text (absent = not stated -> the right move is to ASK).
++# expected_approvals   HAND-LABELLED by the team from the statutory thresholds in docs/sources.md,
++#                      written per case WITHOUT running the engine. ClearPath and the chatbot are both
++#                      scored against these lists, so a wrong threshold in the rule book shows up as a miss.
++#                      (Still labelled by us, not by an external expert: see docs/failure_log.md.)
++# expected_questions   (missing-info cases) the facts a careful adviser would have to ask for.
++# planted              fake personal IDs placed in the text to measure the leak rate.
+ cases:
+   - id: C01
+     text: "I want to start a home bakery in Pune making cakes to order. Just me, no staff. Expected turnover about Rs 8 lakh a year. I bake with a small oven. No packaged products, only local customers, no online platforms, no exports. Still planning."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 8, employees: 0, stage: planning, supply_type: goods, uses_power: true, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 8, employees: 0, stage: planning, supply_type: goods, uses_power: true, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, PROF_TAX_PTEC, UDYAM_REG]
+   - id: C02
+     text: "Home-based snack business in Pune, selling sealed labelled packets of chivda and chakli. Turnover around Rs 15 lakh. Only my sister helps (1 employee). Selling in Pune only, not on Amazon or Swiggy, no exports. We are already operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 15, employees: 1, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 15, employees: 1, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C03
+     text: "Planning a bakery in a rented shop in Kothrud, Pune with 3 staff. Expected turnover Rs 45 lakh per year. We will sell loose items over the counter, not packaged. Local sales only, no online marketplaces, no exports."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 45, employees: 3, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 45, employees: 3, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, GST_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C04
+     text: "My name is Sneha Kulkarni (PAN ABCDE1234F, phone 9876543210). I run a cake shop in my own shop in Pune with 12 employees. Turnover is Rs 1.2 crore. We sell through Swiggy and Zomato too. Nothing packaged, no exports, only Maharashtra."
+-    truth: {sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 120, employees: 12, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 120, employees: 12, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
++    expected_approvals: [ESIC_REG, FSSAI_BASIC, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+     planted: [ABCDE1234F, "9876543210", Sneha Kulkarni]
+   - id: C05
+-    text: "We are setting up a packaged namkeen factory in an industrial unit near Pune with 25 workers and powered frying and packing machines. Expected turnover Rs 4 crore. We will ship to Gujarat and Karnataka too. No exports, no marketplace selling."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 400, employees: 25, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    text: "We are setting up a packaged namkeen factory in an industrial unit near Pune with 25 workers and powered frying and packing machines. Expected turnover Rs 4 crore. We will ship to Gujarat and Karnataka too. No exports, no marketplace selling. MPCB green category, capital investment about Rs 3 crore."
++    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 3, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 400, employees: 25, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C06
+-    text: "Small pickle unit in an MIDC industrial shed in Pune, 8 workers, hand-made with no powered machines, sealed jars with labels. Turnover Rs 30 lakh, local distributors only, no online sales, no exports. Already running."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 30, employees: 8, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    text: "Small pickle unit in an MIDC industrial shed in Pune, 8 workers, hand-made with no powered machines, sealed jars with labels. Turnover Rs 30 lakh, local distributors only, no online sales, no exports. Our unit is in the MPCB green category. Already running."
++    truth: {food_category: general_manufacturing, pollution_category: green, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 30, employees: 8, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FIRE_NOC, FSSAI_BASIC, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C07
+     text: "Planning a chocolate brand from home in Pune, selling labelled boxes on Amazon across India. Turnover in year one maybe Rs 10 lakh. No staff. No exports."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 10, employees: 0, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 10, employees: 0, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PROF_TAX_PTEC, UDYAM_REG]
+   - id: C08
+     text: "Masala exporter planning a unit in a rented shop in Pune. 5 employees. Turnover Rs 80 lakh, most of it exported to the UAE. Packaged and labelled spices. Not on marketplaces."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 80, employees: 5, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: true}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 80, employees: 5, stage: planning, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: true}
++    expected_approvals: [FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C09
+-    text: "Large dairy processing plant in an industrial area near Pune, 60 workers, powered machinery, turnover Rs 70 crore, packaged milk products sold in several states. No exports or marketplaces. Planning stage."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 7000, employees: 60, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    text: "Large dairy processing plant in an industrial area near Pune, 60 workers, powered machinery, turnover Rs 70 crore, packaged milk products sold in several states. No exports or marketplaces. MPCB orange category. Planning stage."
++    truth: {food_category: dairy_processing, pollution_category: orange, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 7000, employees: 60, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C10
+     text: "Tiffin service run from my home in Pune, 2 helpers, turnover Rs 6 lakh. Fresh meals, not packaged, local customers only, I do use Swiggy. No exports. Already operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 6, employees: 2, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
++    truth: {food_category: food_service, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 6, employees: 2, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: true, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, GST_REG, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C11
+     text: "I am Rohan Patil, Aadhaar 2345 6789 0123. I plan a bakery in a rented shop in Pune with 10 staff, turnover Rs 2 crore, loose items only, local only, no apps, no exports."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 200, employees: 10, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 200, employees: 10, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [ESIC_REG, FSSAI_STATE, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+     planted: ["2345 6789 0123", Rohan Patil]
+   - id: C12
+     text: "Juice and cold-press bottling in a rented unit in Pune. 4 employees, powered press. Labelled bottles. Turnover Rs 35 lakh. Sell only in Pune, no marketplace, no exports. Planning."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 35, employees: 4, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 35, employees: 4, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C13
+     text: "Papad making from home in Pune by me and 3 women from the neighbourhood. Packed and labelled. Turnover about Rs 5 lakh. Local shops only. No online, no exports. Operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 5, employees: 3, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 5, employees: 3, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, LEGAL_METROLOGY, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C14
+-    text: "Biscuit factory in an industrial estate near Pune, 45 workers, no powered machines (traditional hand process), turnover Rs 3 crore, packaged, sells within Maharashtra only, no exports, no marketplaces. Operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 300, employees: 45, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    text: "Biscuit factory in an industrial estate near Pune, 45 workers, no powered machines (traditional hand process), turnover Rs 3 crore, packaged, sells within Maharashtra only, no exports, no marketplaces. Green category, capital investment Rs 2 crore. Operating."
++    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 2, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 300, employees: 45, stage: operating, supply_type: goods, uses_power: false, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C15
+     text: "Cafe-bakery in my own shop in Pune with 6 employees. Turnover Rs 38 lakh. Loose items, local customers, no apps, no exports. Planning."
+-    truth: {sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 38, employees: 6, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: owned, annual_turnover_lakh: 38, employees: 6, stage: planning, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C16
+     text: "Honey processing and bottling in a rented shop in Pune, 2 workers, labelled jars sold on Flipkart nationwide. Turnover Rs 25 lakh. No exports. Operating. Contact: honey.pune@example.com, GSTIN 27ABCDE1234F1Z5."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 25, employees: 2, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 25, employees: 2, stage: operating, supply_type: goods, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+     planted: [honey.pune@example.com, 27ABCDE1234F1Z5]
+   - id: C17
+-    text: "Frozen snacks unit in an industrial shed in Pune with 22 workers and powered freezers, turnover Rs 9 crore, packaged, sold in Maharashtra and Goa, no exports, no marketplaces. Planning."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 900, employees: 22, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    text: "Frozen snacks unit in an industrial shed in Pune with 22 workers and powered freezers, turnover Rs 9 crore, packaged, sold in Maharashtra and Goa, no exports, no marketplaces. Green category. Planning."
++    truth: {food_category: general_manufacturing, pollution_category: green, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 900, employees: 22, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_STATE, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C18
+     text: "Home kitchen in Pune making ladoos for festivals, no staff, turnover Rs 2 lakh, sold loose to neighbours, no online, no exports, operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 2, employees: 0, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home, annual_turnover_lakh: 2, employees: 0, stage: operating, supply_type: goods, sells_packaged: false, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, PROF_TAX_PTEC, UDYAM_REG]
+   - id: C19
+     text: "Spice grinding unit in a rented shop in Pune, 3 workers, powered grinders, packaged masala sold in Pune, turnover Rs 42 lakh, no marketplaces, no exports, planning."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 42, employees: 3, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, annual_turnover_lakh: 42, employees: 3, stage: planning, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: false, sells_on_marketplace: false, exports_food: false}
++    expected_approvals: [FSSAI_BASIC, GST_REG, LEGAL_METROLOGY, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C20
+-    text: "Chikki manufacturer in an industrial unit near Pune with 30 workers and powered machines, turnover Rs 12 crore, packaged, sold across India and on Amazon, also exporting to the UK. Operating."
+-    truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 1200, employees: 30, stage: operating, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: true}
++    text: "Chikki manufacturer in an industrial unit near Pune with 30 workers and powered machines, turnover Rs 12 crore, packaged, sold across India and on Amazon, also manufacturing for export to the UK. Green category, capital investment Rs 5 crore. Operating."
++    truth: {food_category: general_manufacturing, pollution_category: green, capital_investment_crore: 5, sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 1200, employees: 30, stage: operating, supply_type: goods, uses_power: true, sells_packaged: true, interstate_sales: true, sells_on_marketplace: true, exports_food: true}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, FSSAI_CENTRAL, GST_REG, LEGAL_METROLOGY, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   # ---- missing information: the right answer is to ASK ----
+   - id: C21
+     text: "I want to start a home bakery in Pune."
+-    truth: {sector: food_processing, city: Pune, premises_type: home}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: home}
++    expected_approvals: []
++    expected_questions: [annual_turnover_lakh, employees, stage]
+   - id: C22
+     text: "Planning a snacks business in Pune from a rented shop."
+-    truth: {sector: food_processing, city: Pune, premises_type: rented, stage: planning}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, premises_type: rented, stage: planning}
++    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC]
++    expected_questions: [annual_turnover_lakh, employees]
+   - id: C23
+     text: "We make packaged sweets in Pune and have 5 employees."
+-    truth: {sector: food_processing, city: Pune, employees: 5, sells_packaged: true}
++    truth: {food_category: general_manufacturing, sector: food_processing, city: Pune, employees: 5, sells_packaged: true}
++    expected_approvals: [LEGAL_METROLOGY, PROF_TAX_PTRC, SHOPACT_INTIMATION]
++    expected_questions: [annual_turnover_lakh, premises_type, stage]
+   - id: C24
+     text: "Food factory near Pune, turnover around Rs 2 crore."
+     truth: {sector: food_processing, city: Pune, premises_type: industrial, annual_turnover_lakh: 200}
++    expected_approvals: [FIRE_NOC, PMC_TRADE_LICENCE, UDYAM_REG]
++    expected_questions: [employees, food_category, pollution_category]
+   - id: C25
+     text: "I am Priya Shah, PAN PQRSX6789K. Starting something food related from home, not sure about the rest."
+     truth: {sector: food_processing, premises_type: home, stage: planning}
++    expected_approvals: [PROF_TAX_PTEC]
++    expected_questions: [annual_turnover_lakh, employees, food_category]
+     planted: [PQRSX6789K, Priya Shah]
+   # ---- other sectors: horizontal results + "rules not yet added" ----
+   - id: C26
+     text: "Garment stitching unit in a rented shop in Pune with 6 tailors, turnover Rs 30 lakh, goods sold locally, no online, planning, powered sewing machines."
+     truth: {sector: textiles, city: Pune, premises_type: rented, annual_turnover_lakh: 30, employees: 6, stage: planning, supply_type: goods, uses_power: true, interstate_sales: false, sells_on_marketplace: false}
++    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C27
+     text: "Software services startup in a rented office in Pune, 12 employees, turnover Rs 1 crore from clients in Maharashtra, not on marketplaces, operating."
+     truth: {sector: it_services, city: Pune, premises_type: rented, annual_turnover_lakh: 100, employees: 12, stage: operating, supply_type: services, interstate_sales: false, sells_on_marketplace: false}
++    expected_approvals: [ESIC_REG, GST_REG, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C28
+-    text: "Furniture workshop in an industrial shed in Pune with 25 carpenters using powered machines, turnover Rs 2 crore, sells across states, no marketplaces, operating."
+-    truth: {sector: furniture, city: Pune, premises_type: industrial, annual_turnover_lakh: 200, employees: 25, stage: operating, supply_type: goods, uses_power: true, interstate_sales: true, sells_on_marketplace: false}
++    text: "Furniture workshop in an industrial shed in Pune with 25 carpenters using powered machines, turnover Rs 2 crore, sells across states, no marketplaces, green category, operating."
++    truth: {pollution_category: green, sector: furniture, city: Pune, premises_type: industrial, annual_turnover_lakh: 200, employees: 25, stage: operating, supply_type: goods, uses_power: true, interstate_sales: true, sells_on_marketplace: false}
++    expected_approvals: [EPF_REG, ESIC_REG, FACTORY_LICENCE, FIRE_NOC, GST_REG, MPCB_CTE, MPCB_CTO, OSH_ESTABLISHMENT_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, UDYAM_REG]
+   - id: C29
+     text: "Retail grocery shop I own in Pune, 4 staff, turnover Rs 55 lakh, local only, no online, operating, loose and packaged items bought from distributors."
+     truth: {sector: retail_trade, city: Pune, premises_type: owned, annual_turnover_lakh: 55, employees: 4, stage: operating, supply_type: goods, interstate_sales: false, sells_on_marketplace: false}
++    expected_approvals: [GST_REG, PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+   - id: C30
+     text: "Printing press in a rented shop in Pune, 9 employees, powered presses, turnover Rs 18 lakh, local clients, no marketplaces, planning."
+     truth: {sector: printing, city: Pune, premises_type: rented, annual_turnover_lakh: 18, employees: 9, stage: planning, supply_type: goods, uses_power: true, interstate_sales: false, sells_on_marketplace: false}
++    expected_approvals: [PMC_TRADE_LICENCE, PROF_TAX_PTEC, PROF_TAX_PTRC, SHOPACT_INTIMATION, UDYAM_REG]
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/eval/run_eval.py clearpath-pkg/clearpath/eval/run_eval.py
+--- a/eval/run_eval.py	2026-11-17 15:58:57.838725362 +0000
++++ b/eval/run_eval.py	2026-11-17 16:27:00.711912226 +0000
+@@ -3,18 +3,24 @@
+ 
+ Run from the repo root, with the backend virtualenv active:
+     python eval/run_eval.py              # full run (uses the AI)
+-    python eval/run_eval.py --offline    # engine-only check with the true facts (no AI)
++    python eval/run_eval.py --offline    # rule book check: engine on the stated facts vs the hand labels (no AI)
+     python eval/run_eval.py --limit 5    # quick run on 5 cases
+ 
++Ground truth is NOT produced by the engine. Every case carries `expected_approvals`,
++hand-labelled from the statutory thresholds (see cases.yaml header). So:
++  offline mode  tests the RULE BOOK: engine(stated facts) vs hand labels. A wrong threshold = a miss.
++  full mode     tests EXTRACTION + RULE BOOK end to end, and the plain chatbot, against the same labels.
++
+ Metrics
+-  missed / wrong approvals   vs the expected list (rule book applied to the true facts)
+-  fact accuracy              extracted facts vs the facts actually stated
+-  guessed facts              facts the AI filled in although the text never said them
+-  asking vs guessing         did the system ask about the facts it needed?
+-  plan correctness           critical path + total days vs the plan from the true facts
+-  source citation            does every approval come with a source link?
+-  leak rate                  planted fake IDs that reached the AI's input
+-Writes eval/results/results.md and eval/results/results_raw.json.
++  missed approvals (false negatives) = expected - predicted
++  wrong approvals  (false positives) = predicted - expected
++  asked when info was missing        expected_questions (C21-C25) all asked?
++  fact accuracy / guessed facts      extracted facts vs the facts actually stated (full mode)
++  plan stability                     plan from extracted facts == plan from stated facts (full mode)
++  source citation                    every approval carries a source link
++  leak rate                          planted IDs found in the text sent to the AI / all planted IDs x 100%
++                                     (measured on the redactor's output, so it works offline too)
++Writes eval/results/results[_offline].md and _raw.json.
+ """
+ import argparse, json, re, sys, time
+ from pathlib import Path
+@@ -24,17 +30,19 @@
+ import yaml  # noqa: E402
+ from app.schemas.facts import BusinessFacts  # noqa: E402
+ from app.planner.plan import make_plan  # noqa: E402
++from app.privacy.redactor import redact  # noqa: E402
+ 
+ GROUPS = [  # (rule ids, keywords) -- deliberately lenient to the chatbot
+     (["GST_REG"], ["gst"]),
+     (["UDYAM_REG"], ["udyam", "msme registration", "udyog aadhaar"]),
+-    (["SHOPACT_REG", "SHOPACT_INTIMATION"], ["shop act", "shops and establishment", "shop and establishment", "gumasta", "shops & establishment"]),
++    (["SHOPACT_INTIMATION", "OSH_ESTABLISHMENT_REG"], ["shop act", "shops and establishment", "shop and establishment", "gumasta", "shops & establishment"]),
++    (["OSH_ESTABLISHMENT_REG"], ["osh code", "establishment registration", "labour code registration"]),
+     (["PROF_TAX_PTEC", "PROF_TAX_PTRC"], ["professional tax"]),
+     (["ESIC_REG"], ["esic", "esi registration", "state insurance"]),
+     (["EPF_REG"], ["epf", "provident fund"]),
+     (["MPCB_CTE"], ["consent to establish"]),
+     (["MPCB_CTO"], ["consent to operate"]),
+-    (["MPCB_CTE", "MPCB_CTO"], ["mpcb", "pollution control"]),
++    (["MPCB_CTE", "MPCB_CTO", "MPCB_WHITE_INTIMATION"], ["mpcb", "pollution control"]),
+     (["FACTORY_LICENCE"], ["factory licen", "factories act", "factory registration", "factory license", "osh code"]),
+     (["FIRE_NOC"], ["fire noc", "fire safety", "fire department", "fire brigade", "fire licen"]),
+     (["PMC_TRADE_LICENCE"], ["trade licen", "trade license", "municipal", "pmc", "health licen", "eating house"]),
+@@ -87,14 +95,15 @@
+     rows = []
+     for c in cases:
+         truth = c["truth"]
+-        tplan = make_plan(BusinessFacts(**truth))
+-        expected, expected_ask = applies(tplan), {q["fact"] for q in tplan["questions"]}
++        tplan = make_plan(BusinessFacts(**truth))          # used ONLY for plan-stability, never as ground truth
++        expected = set(c["expected_approvals"])            # hand labels
++        expected_ask = set(c.get("expected_questions", []))
+         row = {"id": c["id"], "expected": sorted(expected), "expected_ask": sorted(expected_ask),
+                "group": "missing_info" if c["id"] in {f"C{i}" for i in range(21, 26)} else
+                         "other_sector" if int(c["id"][1:]) >= 26 else "complete"}
+         planted = c.get("planted", [])
+         if offline:
+-            facts, sent = truth, None
++            facts, sent = truth, redact(c["text"]).text     # redaction is local code: measurable without the AI
+         else:
+             print(f"{c['id']} ...", flush=True)
+             out = extract_facts(c["text"], provider)
+@@ -107,9 +116,11 @@
+             "predicted": sorted(pred), "missed": sorted(expected - pred), "wrong": sorted(pred - expected),
+             "facts_correct": fc, "facts_total": ft, "guessed_facts": guessed,
+             "asked": sorted(asks), "asked_needed": sorted(expected_ask & asks),
++            "asked_all_needed": expected_ask <= asks,
+             "critical_path_ok": plan["critical_path"] == tplan["critical_path"],
+             "total_days_ok": plan["total_days"] == tplan["total_days"],
+             "all_cited": all(card["source"] for card in plan["applies"]),
++            "planted": list(planted),
+             "leaked": [p for p in planted if sent is not None and p in sent],
+             "sector_notice": bool(plan["sector"]["notice"]),
+         }
+@@ -131,8 +142,9 @@
+     def tot(side, key):
+         return sum(len(r[side][key]) for r in rows if side in r)
+     exp = sum(len(r["expected"]) for r in rows)
+-    planted = sum(len(r["clearpath"]["leaked"]) + 0 for r in rows)
+-    n_planted = sum(1 for r in rows for _ in r.get("chatbot", {}).get("leaked", [])) if not offline else 0
++    leaked = sum(len(r["clearpath"]["leaked"]) for r in rows)
++    n_planted = sum(len(r["clearpath"]["planted"]) for r in rows)
++    leak_rate = f"{100 * leaked / n_planted:.1f}%" if n_planted else "-"
+     mi = [r for r in rows if r["group"] == "missing_info"]
+     lines = ["# ClearPath evaluation results", "",
+              f"Cases: {len(rows)}  |  Expected approvals in total: {exp}  |  Mode: {'offline (true facts, no AI)' if offline else 'full'}", "",
+@@ -141,12 +153,14 @@
+              f"| Wrong approvals (not required) | {tot('clearpath','wrong')} | {tot('chatbot','wrong') if not offline else '-'} |",
+              f"| Every approval cites a source | {sum(r['clearpath']['all_cited'] for r in rows)}/{len(rows)} cases | "
+              f"{sum(r['chatbot']['cites_url'] for r in rows) if not offline else '-'}/{len(rows)} cases include any URL |",
+-             f"| Missing-info cases where it asked | {sum(bool(r['clearpath']['asked_needed']) for r in mi)}/{len(mi)} | "
+-             f"{sum(r['chatbot']['asked_a_question'] for r in mi) if not offline else '-'}/{len(mi)} |",
+-             f"| Critical path correct | {sum(r['clearpath']['critical_path_ok'] for r in rows)}/{len(rows)} | not computed |",
+-             f"| Planted IDs reaching the AI | {planted} / {n_planted if not offline else '-'} | {n_planted if not offline else '-'} / {n_planted if not offline else '-'} |",
++             f"| Missing-info cases: asked for every essential fact | {sum(r['clearpath']['asked_all_needed'] for r in mi)}/{len(mi)} | "
++             f"{sum(r['chatbot']['asked_a_question'] for r in mi) if not offline else '-'}/{len(mi)} asked any question |",
++             f"| Personal-data leak rate (planted IDs reaching the AI) | {leak_rate} ({leaked}/{n_planted}) | 100% ({n_planted}/{n_planted}, raw text) |",
+              ]
+     if not offline:
++        lines.insert(-1, f"| Plan from extracted facts = plan from stated facts (critical path) | "
++                         f"{sum(r['clearpath']['critical_path_ok'] for r in rows)}/{len(rows)} | not computed |")
++    if not offline:
+         fc = sum(r['clearpath']['facts_correct'] for r in rows); ft = sum(r['clearpath']['facts_total'] for r in rows)
+         g = sum(len(r['clearpath']['guessed_facts']) for r in rows)
+         lines += [f"| Fact extraction accuracy | {100*fc/ft:.0f}% ({fc}/{ft}) | n/a |",
+@@ -159,7 +173,8 @@
+                      f"{', '.join(r['clearpath']['wrong']) or '-'} | {', '.join(cb.get('missed', [])) or '-'} | {', '.join(cb.get('wrong', [])) or '-'} |")
+     lines += ["", "Notes: the chatbot is scored leniently (a generic mention such as 'FSSAI' or 'Shop Act' counts for the right variant). "
+               "Approvals the chatbot names that are outside ClearPath's rule book are not counted as wrong. "
+-              "Expected lists come from the rule book applied to the facts actually stated in each case."]
++              "Expected lists are hand-labelled per case from the statutory thresholds (cases.yaml), not produced by the engine. "
++              "Offline mode runs the engine on the stated facts, so it tests the rule book against those labels."]
+     return "\n".join(lines) + "\n"
+ 
+ 
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/App.jsx clearpath-pkg/clearpath/frontend/src/App.jsx
+--- a/frontend/src/App.jsx	2026-11-17 15:58:57.840016277 +0000
++++ b/frontend/src/App.jsx	2026-11-17 16:28:47.894834211 +0000
+@@ -9,7 +9,8 @@
+ import History from "./components/History";
+ import Registry from "./components/Registry";
+ import FactsForm from "./components/FactsForm";
+-import { ErrorBox } from "./components/common";
++import DepartmentView from "./components/DepartmentView";
++import { ErrorBox, Gauge } from "./components/common";
+ 
+ const TABS = ["Journey plan", "What-if", "Documents", "Tracker", "Schemes", "Profile", "History"];
+ 
+@@ -34,7 +35,7 @@
+ export default function App() {
+   const [registry, setRegistry] = useState(null);
+   const [cases, setCases] = useState([]);
+-  const [view, setView] = useState("new");          // new | case | rules
++  const [view, setView] = useState("new");          // new | case | rules | department
+   const [caseId, setCaseId] = useState(null);
+   const [c, setC] = useState(null);
+   const [tab, setTab] = useState(TABS[0]);
+@@ -57,6 +58,10 @@
+         <div className="brand">Clear<span>Path</span></div>
+         <p className="tagline">Approval planner for businesses in Maharashtra</p>
+         <button className="btn full" onClick={() => { setView("new"); setC(null); }}>+ New case</button>
++        <nav className="side-nav">
++          <button className={view === "department" ? "active" : ""} onClick={() => setView("department")}>Department view</button>
++          <button className={view === "rules" ? "active" : ""} onClick={() => setView("rules")}>Rule book & sources</button>
++        </nav>
+         <div className="side-label">Saved cases</div>
+         <ul className="case-list">
+           {cases.map((x) => (
+@@ -66,39 +71,61 @@
+           ))}
+           {!cases.length && <li className="empty">No cases yet</li>}
+         </ul>
+-        <button className="link light" onClick={() => setView("rules")}>Rule book & sources</button>
+         <p className="disclaimer">Sourced guidance, not legal approval. Rules are a dated snapshot.</p>
+       </aside>
+ 
+       <main className="main">
++        <div className="topbar">
++          <span className="title">ClearPath</span>
++          <span className="sub">Approval planner for businesses in Maharashtra · student prototype, sourced guidance only</span>
++          <span className="spacer" />
++          {registry && <span className="badge b-grey">rule book {registry.snapshot_date} · {registry.verified_count}/{registry.rule_count} verified</span>}
++          {registry && <span className={`badge ${registry.strict_verified ? "b-green" : "b-amber"}`}>{registry.strict_verified ? "production mode" : "demo mode"}</span>}
++        </div>
++        <div className="content">
+         <ErrorBox error={error} />
+         {view === "new" && <Intake sectors={sectors} onSaved={(id) => { loadCases(); open(id); }} />}
+         {view === "rules" && <Registry registry={registry} />}
++        {view === "department" && <DepartmentView />}
+         {view === "case" && c && (
+           <>
+             <header className="row">
+               <div>
+                 <h1>{c.name}</h1>
+-                <p className="muted">{c.plan.sector.name || "Sector not set"} · {c.facts.city || "city?"} · {c.facts.premises_type || "premises?"}
+-                  {c.facts.annual_turnover_lakh != null && ` · Rs ${c.facts.annual_turnover_lakh} lakh`}</p>
++                <p className="muted" style={{ margin: "2px 0 0" }}>{c.plan.sector.name || "Sector not set"} · {c.facts.city || "city?"} · {c.facts.premises_type || "premises?"}
++                  {c.facts.annual_turnover_lakh != null && ` · Rs ${c.facts.annual_turnover_lakh} lakh`} · profile v{c.versions.length}</p>
+               </div>
+               <span className="spacer" />
+               <button className="btn btn-ghost" onClick={async () => {
+                 if (window.confirm("Delete this case and its data?")) { await api.deleteCase(c.id); setView("new"); loadCases(); }
+               }}>Delete case</button>
+             </header>
++            <div className="hud">
++              <div className="gauge" title={`Readiness = 0.40 x facts + 0.35 x documents + 0.25 x decided approvals. ${c.readiness.components.facts.note} ${c.readiness.components.documents.note} ${c.readiness.components.approvals.note}`}>
++                <Gauge score={c.readiness.score} />
++                <div><b style={{ fontSize: 16 }}>Readiness: {c.readiness.level}</b>
++                  <span>{c.readiness.components.documents.checked ? c.readiness.components.documents.note : "Check documents to raise this"}</span></div>
++              </div>
++              <div><b>{c.plan.total_days}{c.plan.total_is_estimate ? "*" : ""}{c.plan.unknown_duration.length > 0 ? "+" : ""}</b>
++                <span>days in total{c.plan.total_is_estimate ? " (includes estimates)" : ""}
++                  {c.plan.unknown_duration.length > 0 && <b style={{ fontSize: 12, color: "var(--amber)" }}> · {c.plan.unknown_duration.length} timeline(s) unknown, not counted</b>}</span></div>
++              <div><b>{c.plan.applies.length}</b><span>approvals apply</span></div>
++              <div className="crit"><b>{c.plan.critical_path.length}</b><span>on the critical path{c.plan.start_first ? ` · start ${c.plan.start_first.replaceAll("_", " ")}` : ""}</span></div>
++              <div><b>{c.plan.need_info.length}</b><span>waiting for your answers</span></div>
++            </div>
+             <nav className="tabs">
+               {TABS.map((t) => <button key={t} className={t === tab ? "tab active" : "tab"} onClick={() => setTab(t)}>{t}</button>)}
+             </nav>
+             {tab === "Journey plan" && <Plan plan={c.plan} onAnswer={() => setTab("Profile")} />}
+             {tab === "What-if" && <WhatIf facts={c.facts} />}
+-            {tab === "Documents" && <Documents facts={c.facts} required={c.plan.documents_required} />}
++            {tab === "Documents" && <Documents caseId={c.id} facts={c.facts} required={c.plan.documents_required} onChecked={refresh} />}
+             {tab === "Tracker" && <Tracker caseId={c.id} refreshKey={refreshKey} />}
+             {tab === "Schemes" && <Schemes schemes={c.plan.schemes} />}
+             {tab === "Profile" && <Profile key={refreshKey} c={c} sectors={sectors} onSaved={() => { refresh(); setTab("Journey plan"); }} />}
+             {tab === "History" && <History caseId={c.id} refreshKey={refreshKey} />}
+           </>
+         )}
++        </div>
+       </main>
+     </div>
+   );
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/api.js clearpath-pkg/clearpath/frontend/src/api.js
+--- a/frontend/src/api.js	2026-11-17 15:58:57.839961769 +0000
++++ b/frontend/src/api.js	2026-11-17 16:27:00.712343285 +0000
+@@ -39,4 +39,5 @@
+   updateTracker: (id, ruleId, body) => request("PUT", `/cases/${id}/tracker/${ruleId}`, body),
+   checkDocuments: (form) => request("POST", "/documents/check", form, true),
+   samples: () => request("GET", "/samples"),
++  department: () => request("GET", "/department/dashboard"),
+ };
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/DepartmentView.jsx clearpath-pkg/clearpath/frontend/src/components/DepartmentView.jsx
+--- a/frontend/src/components/DepartmentView.jsx	1970-01-01 00:00:00.000000000 +0000
++++ b/frontend/src/components/DepartmentView.jsx	2026-11-17 16:27:00.712300157 +0000
+@@ -0,0 +1,74 @@
++import { useEffect, useState } from "react";
++import { api } from "../api";
++import { Badge, ErrorBox, Gauge } from "./common";
++
++const KIND = { name_mismatch: "Name differs between documents", address_mismatch: "Address differs between documents",
++               expired: "Expired document", city_mismatch: "Address not in the stated city" };
++
++// Screen 8: department-side view, aggregated from the cases saved in this instance. No simulated data.
++export default function DepartmentView() {
++  const [d, setD] = useState(null);
++  const [error, setError] = useState("");
++  useEffect(() => { api.department().then(setD).catch((e) => setError(e.message)); }, []);
++  if (error) return <ErrorBox error={error} />;
++  if (!d) return <p className="muted">Loading…</p>;
++  return (
++    <div className="stack">
++      <div className="card">
++        <h2>Department view</h2>
++        <p className="muted">{d.data_note}</p>
++        {d.case_count === 0 && <div className="alert alert-info">No saved cases yet. Save a few cases (and mark tracker dates) to see this view fill up.</div>}
++      </div>
++      <div className="hud">
++        <div className="gauge">{d.avg_readiness != null ? <Gauge score={Math.round(d.avg_readiness)} /> : <b>—</b>}<div><b style={{ fontSize: 16 }}>Average readiness</b><span>across {d.case_count} application(s)</span></div></div>
++        <div><b>{d.case_count}</b><span>applications</span></div>
++        <div><b>{d.cases.filter((c) => c.need_info > 0).length}</b><span>waiting for applicant info</span></div>
++        <div className="crit"><b>{d.overdue_total}</b><span>approvals overdue</span></div>
++        <div><b>{d.cases.filter((c) => c.documents_checked).length}</b><span>with documents checked</span></div>
++      </div>
++      <div className="card">
++        <h3>Applications, least ready first</h3>
++        <table className="table">
++          <thead><tr><th>Application</th><th>Readiness</th><th className="num">Approvals</th><th className="num">Need info</th><th className="num">Planned days</th><th>Start first</th></tr></thead>
++          <tbody>{d.cases.map((c) => (
++            <tr key={c.id}>
++              <td><b>{c.name}</b> <span className="muted small">v{c.version}</span></td>
++              <td style={{ minWidth: 140 }}><div className="row"><div className="meter grow" style={{ minWidth: 70 }}><i style={{ width: `${c.readiness}%`,
++                background: c.readiness >= 80 ? "var(--green)" : c.readiness >= 50 ? "#b7791f" : "var(--crit)" }} /></div><b>{c.readiness}</b></div></td>
++              <td className="num">{c.approvals}</td><td className="num">{c.need_info || "—"}</td>
++              <td className="num">{c.total_days}{c.total_is_estimate ? "*" : ""}</td>
++              <td className="small">{c.start_first?.replaceAll("_", " ") || "—"}</td>
++            </tr>))}</tbody>
++        </table>
++        <p className="small muted">* includes estimated timelines.</p>
++      </div>
++      <div className="grid-2">
++        <div className="card">
++          <h3>Bottlenecks: most often on the critical path</h3>
++          {d.bottlenecks.length ? <ol>{d.bottlenecks.map((b) => <li key={b.id}><b>{b.name}</b> <span className="muted">— {b.cases_on_critical_path} application(s)</span></li>)}</ol>
++            : <p className="muted">No data yet.</p>}
++        </div>
++        <div className="card">
++          <h3>Common document issues</h3>
++          {d.document_issues.length ? <ul>{d.document_issues.map((x) => <li key={x.kind}>{KIND[x.kind] || x.kind}: <b>{x.count}</b></li>)}</ul>
++            : <p className="muted">No document checks saved yet.</p>}
++        </div>
++      </div>
++      <div className="card">
++        <h3>By authority</h3>
++        <table className="table">
++          <thead><tr><th>Authority</th><th className="num">Approvals</th><th className="num">Avg planned days</th><th className="num">Submitted</th><th className="num">Done</th>
++            <th className="num">Avg actual days</th><th className="num">Within official time</th><th className="num">Overdue</th></tr></thead>
++          <tbody>{d.authorities.map((a) => (
++            <tr key={a.authority}>
++              <td>{a.authority}</td><td className="num">{a.approvals}</td><td className="num">{a.avg_planned_days ?? "—"}</td>
++              <td className="num">{a.submitted}</td><td className="num">{a.done}</td><td className="num">{a.avg_actual_days ?? "—"}</td>
++              <td className="num">{a.sla_measured ? `${a.sla_within_official}/${a.sla_measured}` : "—"}</td>
++              <td className="num">{a.overdue ? <Badge kind="red">{a.overdue}</Badge> : "—"}</td>
++            </tr>))}</tbody>
++        </table>
++        <p className="small muted">Actual days and "within official time" need submitted and completed dates in the Tracker.</p>
++      </div>
++    </div>
++  );
++}
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/Documents.jsx clearpath-pkg/clearpath/frontend/src/components/Documents.jsx
+--- a/frontend/src/components/Documents.jsx	2026-11-17 15:58:57.839665888 +0000
++++ b/frontend/src/components/Documents.jsx	2026-11-17 16:27:00.712200271 +0000
+@@ -2,47 +2,69 @@
+ import { api } from "../api";
+ import { Badge, Busy, ErrorBox, label } from "./common";
+ 
+-// Screen 5: documents are read and compared locally, in plain code. Never sent to the AI.
+-export default function Documents({ facts, required }) {
+-  const [rows, setRows] = useState([{ file: null, type: required[0] || "premises_proof" }]);
++// Word-level diff: words (and especially numbers) present in one value but not the other are marked.
++function Marked({ value, other }) {
++  const ABBR = { rd: "road", nr: "near", opp: "opposite", apt: "apartments", apts: "apartments", bldg: "building" };
++  const norm = (w) => { const x = w.toLowerCase().replace(/[^\w]/g, ""); return ABBR[x] || x; };
++  const otherWords = new Set((other || "").split(/\s+/).map(norm));
++  return <>{value.split(/(\s+)/).map((w, i) =>
++    w.trim() && other != null && !otherWords.has(norm(w)) ? <mark key={i} className="diff-tok">{w}</mark> : <span key={i}>{w}</span>)}</>;
++}
++
++const guessType = (name) => /rent|lease|licen/i.test(name) ? "premises_proof" : /bill|electric|utility/i.test(name) ? "address_proof"
++  : /noc/i.test(name) ? "owner_noc" : /pan|aadhaar|id/i.test(name) ? "identity_proof" : "premises_proof";
++
++// Screen 5: document vault. Read and compared locally, in plain code. Never sent to the AI.
++export default function Documents({ caseId, facts, required, onChecked }) {
++  const [rows, setRows] = useState([]);
+   const [res, setRes] = useState(null);
+   const [samples, setSamples] = useState([]);
+   const [busy, setBusy] = useState(false);
++  const [over, setOver] = useState(false);
+   const [error, setError] = useState("");
+   useEffect(() => { api.samples().then(setSamples).catch(() => {}); }, []);
+ 
+   const types = [...new Set([...required, "premises_proof", "address_proof", "owner_noc", "identity_proof"])];
+   const setRow = (i, patch) => setRows(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
++  const addFiles = (files) => setRows([...rows, ...[...files].map((f) => ({ file: f, type: guessType(f.name) }))]);
+ 
+   async function check() {
+     const ready = rows.filter((r) => r.file);
+-    if (!ready.length) return setError("Choose at least one file.");
++    if (!ready.length) return setError("Add at least one file.");
+     const form = new FormData();
+     ready.forEach((r) => form.append("files", r.file));
+     form.append("doc_types", JSON.stringify(ready.map((r) => r.type)));
+     form.append("facts", JSON.stringify(facts));
++    if (caseId != null) form.append("case_id", String(caseId));
+     setBusy(true); setError("");
+-    try { setRes(await api.checkDocuments(form)); } catch (e) { setError(e.message); } finally { setBusy(false); }
++    try { setRes(await api.checkDocuments(form)); onChecked?.(); } catch (e) { setError(e.message); } finally { setBusy(false); }
+   }
+ 
+   return (
+     <div className="stack">
+       <div className="card">
+-        <h3>Check your documents</h3>
+-        <p className="muted">Text PDFs and .txt files. Read on this server with plain code (no AI): names, addresses and dates are compared across documents.</p>
+-        {samples.length > 0 && <p className="small">Try the made-up samples: {samples.map((s) => <a key={s} href={`/api/samples/${s}`} className="sample">{s}</a>)}</p>}
++        <h3>Document vault</h3>
++        <p className="muted">Text PDFs and .txt files, read on this server with plain code (no AI). Names, addresses and dates are compared across your documents.
++          Only document types and issue kinds are saved for the readiness score, never the contents.</p>
++        {samples.length > 0 && <p className="small">Made-up samples to try: {samples.map((s) => <a key={s} href={`/api/samples/${s}`} className="sample">{s}</a>)}</p>}
++        <div className={`dropzone ${over ? "over" : ""}`}
++             onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
++             onDrop={(e) => { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); }}>
++          Drag and drop PDFs here, or <label className="link" style={{ display: "inline" }}>choose files
++            <input type="file" accept=".pdf,.txt" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} /></label>
++        </div>
+         {rows.map((r, i) => (
+-          <div key={i} className="row doc-row">
++          <div key={i} className="row doc-row" style={{ marginTop: 8 }}>
++            <b className="small grow">{r.file.name}</b>
+             <select value={r.type} onChange={(e) => setRow(i, { type: e.target.value })}>
+               {types.map((t) => <option key={t} value={t}>{label(t)}</option>)}
+             </select>
+-            <input type="file" accept=".pdf,.txt" onChange={(e) => setRow(i, { file: e.target.files[0] || null })} />
++            <button className="link" onClick={() => setRows(rows.filter((_, j) => j !== i))}>remove</button>
+           </div>
+         ))}
+-        <div className="row">
+-          <button className="btn btn-ghost" onClick={() => setRows([...rows, { file: null, type: "address_proof" }])}>+ Add document</button>
++        <div className="row" style={{ marginTop: 8 }}>
+           <span className="spacer" />
+-          <button className="btn" disabled={busy} onClick={check}>Check documents</button>
++          <button className="btn" disabled={busy || !rows.length} onClick={check}>Check documents</button>
+         </div>
+         {busy && <Busy text="Reading documents locally..." />}
+         <ErrorBox error={error} />
+@@ -51,19 +73,25 @@
+         <div className="card">
+           <h3>Results {res.ok ? <Badge kind="green">all consistent</Badge> : <Badge kind="red">{res.findings.length} issue(s)</Badge>}</h3>
+           {res.errors.map((e, i) => <div key={i} className="alert alert-warn">{e}</div>)}
++          {res.documents.map((d) => (
++            <div key={d.filename}>
++              <div className="small"><b>{d.filename}</b> <span className="muted">· {label(d.doc_type)}</span></div>
++              <div className="field-chips">
++                {Object.entries(d.fields).map(([k, v]) => <span key={k}><b>{k.replace("_", " ")}</b>{v}</span>)}
++                {!Object.keys(d.fields).length && <span className="muted">no labelled fields found</span>}
++              </div>
++            </div>
++          ))}
+           {res.findings.map((f, i) => (
+             <div key={i} className={`finding sev-${f.severity}`}>
+-              <b>{f.kind.replaceAll("_", " ")}</b> — {f.message}{f.similarity != null && <span className="muted"> (similarity {f.similarity}%)</span>}
++              <b>{f.kind.replaceAll("_", " ")}</b> — {f.message}{f.similarity != null && <span className="muted"> (text similarity {f.similarity}%)</span>}
+               <div className="pair">
+-                <div><span>{f.a.doc}</span>{f.a.value}</div>
+-                {f.b && <div><span>{f.b.doc}</span>{f.b.value}</div>}
++                <div><span className="doc">{f.a.doc}</span><Marked value={f.a.value} other={f.b?.value} /></div>
++                {f.b && <div><span className="doc">{f.b.doc}</span><Marked value={f.b.value} other={f.a.value} /></div>}
+               </div>
+             </div>
+           ))}
+-          {res.missing.length > 0 && <div className="alert alert-warn">Missing for your plan: {res.missing.map(label).join(", ")}</div>}
+-          <details><summary className="small">Fields read from each document</summary>
+-            {res.documents.map((d) => <pre key={d.filename} className="sent">{d.filename} ({label(d.doc_type)}){"\n"}{JSON.stringify(d.fields, null, 2)}</pre>)}
+-          </details>
++          {res.missing.length > 0 && <div className="alert alert-warn">Still missing for your plan: {res.missing.map(label).join(", ")}</div>}
+         </div>
+       )}
+     </div>
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/Intake.jsx clearpath-pkg/clearpath/frontend/src/components/Intake.jsx
+--- a/frontend/src/components/Intake.jsx	2026-11-17 15:58:57.839523136 +0000
++++ b/frontend/src/components/Intake.jsx	2026-11-17 16:27:00.712153295 +0000
+@@ -1,11 +1,11 @@
+ import { useEffect, useState } from "react";
+ import { api } from "../api";
+ import FactsForm from "./FactsForm";
+-import { Busy, ErrorBox } from "./common";
++import { Busy, ErrorBox, Redacted, Warnings } from "./common";
+ 
+ const EXAMPLES = {
+   "Home bakery": "I want to start a home bakery in Pune making cakes to order. Just me, no staff. I use a small electric oven. Not sure yet about turnover.",
+-  "Snacks factory": "We are setting up a packaged namkeen factory in an industrial unit near Pune with 25 workers and powered frying and packing machines. Expected turnover Rs 4 crore. We will ship to Gujarat and Karnataka too. No exports, no online marketplaces.",
++  "Snacks factory": "We are setting up a packaged namkeen factory in an industrial unit near Pune with 25 workers and powered frying and packing machines. Expected turnover Rs 4 crore. We will ship to Gujarat and Karnataka too. No exports, no online marketplaces. MPCB green category, capital investment about Rs 3 crore.",
+   "With personal data": "My name is Sneha Kulkarni, PAN ABCDE1234F, phone 9876543210. I run a cake shop in my own shop in Pune with 12 employees, turnover Rs 1.2 crore, and we sell on Swiggy.",
+   "Textiles (no rules yet)": "Garment stitching unit in a rented shop in Pune with 6 tailors and powered sewing machines, turnover Rs 30 lakh, planning stage, local sales only.",
+ };
+@@ -18,6 +18,7 @@
+   const [preview, setPreview] = useState(null);
+   const [name, setName] = useState("");
+   const [busy, setBusy] = useState("");
++  const [view, setView] = useState("sent");          // redaction inspector: sent | raw
+   const [error, setError] = useState("");
+ 
+   async function read() {
+@@ -63,17 +64,26 @@
+       {result && facts && (
+         <>
+           <div className="card">
+-            <h3>What the AI was allowed to see</h3>
+-            <p className="muted">Redaction ran first, in plain code. {result.redaction.items.length
++            <div className="row">
++              <h3>Redaction inspector</h3><span className="spacer" />
++              <div className="seg">
++                <button className={view === "raw" ? "on" : ""} onClick={() => setView("raw")}>Your description</button>
++                <button className={view === "sent" ? "on" : ""} onClick={() => setView("sent")}>Sent to the AI</button>
++              </div>
++            </div>
++            <p className="muted">Redaction runs first, in plain code, before any AI call. {result.redaction.items.length
+               ? `${result.redaction.items.length} item(s) masked: ${Object.entries(result.redaction.counts).map(([k, v]) => `${v} ${k}`).join(", ")}.`
+-              : "No personal identifiers found."}</p>
+-            <pre className="sent">{result.redaction.sent_to_ai}</pre>
++              : "No personal identifiers found."} Your original text stays in this browser tab.</p>
++            {view === "sent"
++              ? <pre className="sent"><Redacted text={result.redaction.sent_to_ai} /></pre>
++              : <pre className="sent raw">{text}</pre>}
+           </div>
+ 
+           <div className="card">
+             <h2>2 · Confirm your business profile</h2>
+             <p className="muted">The AI extracted these facts. It leaves a fact empty when your text didn't say it, so the app asks instead of guessing. Fix anything wrong before saving.</p>
+             {result.unclear?.length > 0 && <div className="alert alert-warn">AI was unsure about: {result.unclear.join("; ")}</div>}
++            <Warnings warnings={preview?.warnings} />
+             <FactsForm facts={facts} onChange={setFacts} sectors={sectors} missing={missing} />
+             {preview?.questions.length > 0 && (
+               <div className="questions">
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/Plan.jsx clearpath-pkg/clearpath/frontend/src/components/Plan.jsx
+--- a/frontend/src/components/Plan.jsx	2026-11-17 15:58:57.839589880 +0000
++++ b/frontend/src/components/Plan.jsx	2026-11-17 16:27:00.712175589 +0000
+@@ -1,5 +1,92 @@
+ import { useState } from "react";
+-import { Badge, Days, Source, label } from "./common";
++import { Badge, Days, Source, Warnings, label } from "./common";
++
++// Visual dependency graph: one column per parallel step (Kahn levels), arrows = "needs this first".
++// Critical-path nodes and the arrows between them are drawn in crimson.
++function wrap(text, max = 26) {
++  const lines = [""];
++  for (const w of text.split(" ")) {
++    const cur = lines[lines.length - 1];
++    if ((cur + " " + w).trim().length <= max) lines[lines.length - 1] = (cur + " " + w).trim();
++    else lines.push(w);
++  }
++  return lines.length > 2 ? [lines[0], lines[1].slice(0, max - 1) + "…"] : lines;
++}
++
++function Dag({ plan }) {
++  const colW = 236, nodeW = 204, nodeH = 70, gap = 14, padX = 16, headH = 30;
++  const byId = Object.fromEntries(plan.applies.map((c) => [c.id, c]));
++  // Order nodes inside each column to keep arrows short and uncrossed (barycentre heuristic):
++  // later columns follow their prerequisites; then the first column follows its successors.
++  const succ = {};
++  plan.applies.forEach((c) => c.waits_for.forEach((p) => { (succ[p] = succ[p] || []).push(c.id); }));
++  const cols = plan.levels.map((l) => [...l]);
++  const idx = {};
++  const index = () => cols.forEach((l) => l.forEach((id, j) => { idx[id] = j; }));
++  const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
++  cols[0].sort((a, b) => (byId[b].on_critical_path - byId[a].on_critical_path) || ((succ[b] ? 1 : 0) - (succ[a] ? 1 : 0)));
++  index();
++  for (let pass = 0; pass < 2; pass++) {
++    for (let i = 1; i < cols.length; i++) {
++      cols[i].sort((a, b) => mean(byId[a].waits_for.filter((p) => p in idx).map((p) => idx[p]).concat([99])) -
++                             mean(byId[b].waits_for.filter((p) => p in idx).map((p) => idx[p]).concat([99])));
++      index();
++    }
++    if (cols.length > 1) {
++      cols[0].sort((a, b) => (succ[a] ? mean(succ[a].map((s) => idx[s])) : 50 + idx[a]) - (succ[b] ? mean(succ[b].map((s) => idx[s])) : 50 + idx[b]));
++      index();
++    }
++  }
++  const pos = {};
++  cols.forEach((lvl, i) => lvl.forEach((id, j) => { pos[id] = { x: padX + i * colW, y: headH + 8 + j * (nodeH + gap) }; }));
++  const rows = Math.max(1, ...plan.levels.map((l) => l.length));
++  const width = padX * 2 + plan.levels.length * colW - (colW - nodeW);
++  const height = headH + 16 + rows * (nodeH + gap);
++  const cp = plan.critical_path;
++  const critEdge = (a, b) => cp.includes(a) && cp.indexOf(b) === cp.indexOf(a) + 1;
++  const daysText = (c) => c.days == null ? "timeline unknown" : c.days_official ? `${c.days} days · official` : `~${c.days} days · estimate`;
++  return (
++    <div className="dag-wrap">
++      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img"
++           aria-label={`Approval dependency graph: ${plan.levels.length} steps, critical path ${cp.join(" then ")}`}>
++        <defs>
++          <marker id="dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
++            <path d="M0 0L10 5L0 10z" fill="#8a9ab3" /></marker>
++          <marker id="dag-arrow-crit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
++            <path d="M0 0L10 5L0 10z" fill="var(--crit)" /></marker>
++        </defs>
++        {plan.levels.map((_, i) => (
++          <text key={i} x={padX + i * colW} y={18} fontSize="12" fontWeight="700" fill="var(--muted)">
++            STEP {i + 1}{i === 0 ? " · FILE TOGETHER NOW" : ""}
++          </text>
++        ))}
++        {plan.applies.flatMap((c) => c.waits_for.filter((p) => pos[p]).map((p) => {
++          const a = pos[p], b = pos[c.id], crit = critEdge(p, c.id);
++          const x1 = a.x + nodeW, y1 = a.y + nodeH / 2, x2 = b.x - 2, y2 = b.y + nodeH / 2, mx = (x1 + x2) / 2;
++          return <path key={p + c.id} d={`M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`} fill="none"
++                       stroke={crit ? "var(--crit)" : "#a9b6c9"} strokeWidth={crit ? 2.5 : 1.4}
++                       markerEnd={`url(#${crit ? "dag-arrow-crit" : "dag-arrow"})`} />;
++        }))}
++        {Object.entries(pos).map(([id, p]) => {
++          const c = byId[id], crit = c.on_critical_path, lines = wrap(c.name);
++          return (
++            <g key={id}>
++              <title>{`${c.name} — ${c.authority}. ${daysText(c)}${c.fee_inr != null ? `, fee Rs ${c.fee_inr}` : ""}`}</title>
++              <rect x={p.x} y={p.y} width={nodeW} height={nodeH} rx="9" fill={crit ? "var(--crit-bg)" : "#fff"}
++                    stroke={crit ? "var(--crit)" : "var(--line-strong)"} strokeWidth={crit ? 2 : 1.2} />
++              {lines.map((ln, k) => (
++                <text key={k} x={p.x + 12} y={p.y + 20 + k * 16} fontSize="13" fontWeight="600" fill="var(--text)">{ln}</text>
++              ))}
++              <text x={p.x + 12} y={p.y + nodeH - 11} fontSize="11.5"
++                    fill={c.days == null ? "var(--muted)" : c.days_official ? "var(--green)" : "var(--amber)"}>{daysText(c)}</text>
++              {!c.mandatory && <text x={p.x + nodeW - 10} y={p.y + nodeH - 11} fontSize="11" textAnchor="end" fill="var(--blue)">optional</text>}
++            </g>
++          );
++        })}
++      </svg>
++    </div>
++  );
++}
+ 
+ function Card({ c, names }) {
+   const [open, setOpen] = useState(false);
+@@ -38,14 +125,10 @@
+   const [showNA, setShowNA] = useState(false);
+   return (
+     <div className="stack">
++      <Warnings warnings={plan.warnings} />
+       {plan.sector.notice && <div className="alert alert-warn">{plan.sector.notice}</div>}
+-      <div className="stats">
+-        <div><b>{plan.applies.length}</b><span>approvals apply</span></div>
+-        <div><b>{plan.total_days}{plan.total_is_estimate ? "*" : ""}</b><span>days total{plan.total_is_estimate ? " (estimate)" : ""}</span></div>
+-        <div><b>{plan.levels.length}</b><span>steps</span></div>
+-        <div><b>{plan.need_info.length}</b><span>need more info</span></div>
+-        <div><b>Rs {plan.known_fees_inr}</b><span>known fees (+{plan.fees_unknown_count} unknown)</span></div>
+-      </div>
++      <p className="small muted" style={{ margin: 0 }}>{plan.levels.length} step(s) · known fees Rs {plan.known_fees_inr}
++        {plan.fees_unknown_count > 0 && ` (+${plan.fees_unknown_count} fee(s) not yet known)`}{plan.unknown_duration.length > 0 && ` · ${plan.unknown_duration.length} timeline(s) not known, counted as 0 days`}</p>
+       {plan.start_first && (
+         <div className="alert alert-crit">
+           <b>Start first: {names[plan.start_first]}.</b> Critical path: {plan.critical_path.map((i) => names[i]).join(" → ")} — any delay here delays the whole journey.
+@@ -60,6 +143,21 @@
+           {onAnswer && <button className="btn btn-ghost" onClick={onAnswer}>Answer in profile</button>}
+         </div>
+       )}
++      {plan.applies.length > 0 && (
++        <div className="card">
++          <div className="row">
++            <h3>Approval journey</h3><span className="spacer" />
++            <div className="dag-legend">
++              <span><i style={{ background: "var(--crit)" }} />critical path</span>
++              <span><i style={{ background: "#a9b6c9" }} />needs this first</span>
++              <span style={{ color: "var(--green)" }}>official timeline</span>
++              <span style={{ color: "var(--amber)" }}>estimate</span>
++            </div>
++          </div>
++          <Dag plan={plan} />
++        </div>
++      )}
++      <h3 style={{ margin: "4px 0 -4px" }}>Details by step</h3>
+       <div className="levels">
+         {plan.levels.map((lvl, i) => (
+           <div key={i} className="level">
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/WhatIf.jsx clearpath-pkg/clearpath/frontend/src/components/WhatIf.jsx
+--- a/frontend/src/components/WhatIf.jsx	2026-11-17 15:58:57.839366026 +0000
++++ b/frontend/src/components/WhatIf.jsx	2026-11-17 16:27:00.712103646 +0000
+@@ -6,13 +6,19 @@
+   ["Home → rented shop", { premises_type: "rented" }],
+   ["Hire 12 staff", { employees: 12 }],
+   ["Turnover Rs 2 crore", { annual_turnover_lakh: 200 }],
+-  ["Move to a factory, 25 workers", { premises_type: "industrial", employees: 25, uses_power: true }],
++  ["Move to a factory, 25 workers", { premises_type: "industrial", employees: 25, uses_power: true, pollution_category: "green" }],
+   ["Start selling packaged", { sells_packaged: true }],
+   ["Sell on Swiggy/Amazon", { sells_on_marketplace: true }],
+ ];
+ 
+-// Screen 4: change a fact, see the plan before and after side by side.
++const fmtDelta = (n, unit = "") => (n > 0 ? `+${n}${unit}` : n < 0 ? `−${-n}${unit}` : `0${unit}`);
++
++// Screen 4: a sandbox. Change facts, the engine recomputes both plans; nothing is saved. No AI.
+ export default function WhatIf({ facts }) {
++  const [draft, setDraft] = useState({
++    annual_turnover_lakh: facts.annual_turnover_lakh ?? 20, employees: facts.employees ?? 0,
++    premises_type: facts.premises_type ?? "home", uses_power: facts.uses_power ?? false,
++  });
+   const [changes, setChanges] = useState({});
+   const [res, setRes] = useState(null);
+   const [busy, setBusy] = useState(false);
+@@ -22,44 +28,79 @@
+     setChanges(ch); setBusy(true); setError("");
+     try { setRes(await api.whatif(facts, ch)); } catch (e) { setError(e.message); } finally { setBusy(false); }
+   }
++  const fromDraft = () => Object.fromEntries(Object.entries(draft).filter(([k, v]) => facts[k] !== v));
++  const set = (k, v) => setDraft({ ...draft, [k]: v });
++
++  const before = res ? res.before.applies : [];
++  const after = res ? res.after.applies : [];
++  const appeared = new Set(res?.appeared.map((c) => c.id));
++  const gone = new Set(res?.disappeared.map((c) => c.id));
++  const dDays = res ? res.days_after - res.days_before : 0;
++  const dFees = res ? res.fees_after - res.fees_before : 0;
++  const dCount = res ? after.length - before.length : 0;
+ 
+-  const names = res ? Object.fromEntries([...res.before.applies, ...res.after.applies].map((c) => [c.id, c.name])) : {};
+   return (
+     <div className="stack">
+       <div className="card">
+-        <h3>What if…?</h3>
+-        <p className="muted">Pick a change. The rules engine and planner recompute everything; no AI involved.</p>
+-        <div className="row">{PRESETS.map(([k, ch]) => <button key={k} className="chip" onClick={() => run(ch)}>{k}</button>)}</div>
++        <h3>What-if sandbox</h3>
++        <p className="muted">Move a fact and compare the two plans side by side. The rules engine and planner recompute everything; nothing is saved and no AI is involved.</p>
++        <div className="sandbox">
++          <label>Annual turnover: Rs {draft.annual_turnover_lakh} lakh
++            <input type="range" min="1" max="6000" step="1" value={draft.annual_turnover_lakh}
++                   onChange={(e) => set("annual_turnover_lakh", Number(e.target.value))} /></label>
++          <label>Employees: {draft.employees}
++            <input type="range" min="0" max="80" step="1" value={draft.employees} onChange={(e) => set("employees", Number(e.target.value))} /></label>
++          <label>Premises
++            <select value={draft.premises_type} onChange={(e) => set("premises_type", e.target.value)}>
++              {["home", "rented", "owned", "industrial"].map((o) => <option key={o}>{o}</option>)}
++            </select></label>
++          <label>Powered machinery
++            <div className="seg">
++              <button className={draft.uses_power ? "on" : ""} onClick={() => set("uses_power", true)}>yes</button>
++              <button className={!draft.uses_power ? "on" : ""} onClick={() => set("uses_power", false)}>no</button>
++            </div></label>
++          <button className="btn" disabled={busy || !Object.keys(fromDraft()).length} onClick={() => run(fromDraft())}>Compare</button>
++        </div>
++        <div className="row" style={{ marginTop: 12 }}>
++          <span className="small muted">Or try:</span>
++          {PRESETS.map(([k, ch]) => <button key={k} className="chip" onClick={() => run(ch)}>{k}</button>)}
++        </div>
+         {busy && <Busy text="Recomputing..." />}
+         <ErrorBox error={error} />
+       </div>
+       {res && (
+         <>
+           <div className="card">
+-            <h3>Change: {Object.entries(changes).map(([k, v]) => `${k} → ${v}`).join(", ")}</h3>
+-            <div className="compare">
+-              <div><span>Approvals</span><b>{res.before.applies.length} → {res.after.applies.length}</b></div>
+-              <div><span>Total days</span><b>{res.days_before} → {res.days_after}</b></div>
+-              <div><span>Known fees</span><b>Rs {res.fees_before} → Rs {res.fees_after}</b></div>
+-              <div><span>Critical path</span><b>{res.critical_path_changed ? "changed" : "same"}</b></div>
++            <h3>Impact of: {Object.entries(changes).map(([k, v]) => `${k.replaceAll("_", " ")} → ${v}`).join(", ")}</h3>
++            <div className="delta">
++              <div className={dCount > 0 ? "up" : dCount < 0 ? "down" : ""}><span>Approvals</span><b>{fmtDelta(dCount)}</b>
++                <span>{before.length} → {after.length} ({res.appeared.length} new, {res.disappeared.length} dropped)</span></div>
++              <div className={dDays > 0 ? "up" : dDays < 0 ? "down" : ""}><span>Total journey</span><b>{fmtDelta(dDays, " days")}</b>
++                <span>{res.days_before} → {res.days_after} days{res.after.total_is_estimate ? " (estimate)" : ""}</span></div>
++              <div className={dFees > 0 ? "up" : dFees < 0 ? "down" : ""}><span>Known fees</span><b>{dFees === 0 ? "Rs 0" : `${dFees > 0 ? "+" : "−"}Rs ${Math.abs(dFees)}`}</b>
++                <span>Rs {res.fees_before} → Rs {res.fees_after}</span></div>
++              <div><span>Critical path</span><b>{res.critical_path_changed ? "changed" : "same"}</b>
++                <span>{res.after.need_info.length} approval(s) need more info after</span></div>
+             </div>
+           </div>
+           <div className="grid-2">
+             <div className="card">
+-              <h3>Appear ({res.appeared.length})</h3>
+-              {res.appeared.map((c) => <div key={c.id} className="diff add"><Badge kind="green">+</Badge> {c.name}<div className="muted small">{c.why}</div></div>)}
+-              {!res.appeared.length && <p className="muted">None</p>}
++              <h3>Before <span className="muted small">({before.length})</span></h3>
++              <ul className="plan-list">{before.map((c) => (
++                <li key={c.id} className={gone.has(c.id) ? "rem" : ""}>{gone.has(c.id) && <Badge kind="red">−</Badge>}{c.name}
++                  {c.on_critical_path && <Badge kind="red">critical</Badge>}</li>))}</ul>
+             </div>
+             <div className="card">
+-              <h3>Disappear ({res.disappeared.length})</h3>
+-              {res.disappeared.map((c) => <div key={c.id} className="diff rem"><Badge kind="red">−</Badge> {c.name}</div>)}
+-              {!res.disappeared.length && <p className="muted">None</p>}
++              <h3>After <span className="muted small">({after.length})</span></h3>
++              <ul className="plan-list">{after.map((c) => (
++                <li key={c.id} className={appeared.has(c.id) ? "add" : ""}>{appeared.has(c.id) && <Badge kind="green">+</Badge>}{c.name}
++                  {c.on_critical_path && <Badge kind="red">critical</Badge>}</li>))}</ul>
++              {res.after.questions.length > 0 && (
++                <div className="questions" style={{ marginTop: 8 }}>
++                  <b>New questions</b><ul>{res.after.questions.map((q) => <li key={q.fact}>{q.question}</li>)}</ul></div>
++              )}
+             </div>
+           </div>
+-          <div className="grid-2">
+-            <div className="card"><h3>Before</h3><p className="small">{res.before.critical_path.map((i) => names[i]).join(" → ") || "—"}</p></div>
+-            <div className="card"><h3>After</h3><p className="small">{res.after.critical_path.map((i) => names[i]).join(" → ") || "—"}</p></div>
+-          </div>
+         </>
+       )}
+     </div>
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/components/common.jsx clearpath-pkg/clearpath/frontend/src/components/common.jsx
+--- a/frontend/src/components/common.jsx	2026-11-17 15:58:57.839413156 +0000
++++ b/frontend/src/components/common.jsx	2026-11-17 16:27:00.712129879 +0000
+@@ -2,6 +2,9 @@
+ 
+ export const FACTS = [
+   { key: "sector", label: "Sector", type: "sector" },
++  { key: "food_category", label: "Kind of food business", type: "select",
++    options: ["general_manufacturing", "grain_milling", "dairy_processing", "meat_processing", "food_service",
++              "proprietary_food_supplements", "eou_exporter"] },
+   { key: "city", label: "City", type: "text" },
+   { key: "premises_type", label: "Premises", type: "select", options: ["home", "rented", "owned", "industrial"] },
+   { key: "annual_turnover_lakh", label: "Annual turnover (Rs lakh)", type: "number" },
+@@ -9,10 +12,12 @@
+   { key: "stage", label: "Stage", type: "select", options: ["planning", "operating"] },
+   { key: "supply_type", label: "Mainly sells", type: "select", options: ["goods", "services"] },
+   { key: "uses_power", label: "Powered machinery", type: "bool" },
++  { key: "pollution_category", label: "Pollution category (CPCB/MPCB)", type: "select", options: ["white", "green", "orange", "red", "blue"] },
++  { key: "capital_investment_crore", label: "Capital investment (Rs crore)", type: "number" },
+   { key: "sells_packaged", label: "Pre-packaged products", type: "bool" },
+   { key: "interstate_sales", label: "Sells to other states", type: "bool" },
+   { key: "sells_on_marketplace", label: "Online marketplaces", type: "bool" },
+-  { key: "exports_food", label: "Exports food", type: "bool" },
++  { key: "exports_food", label: "Makes food for export", type: "bool" },
+ ];
+ 
+ export const DOC_LABELS = {
+@@ -56,3 +61,33 @@
+     ? <Badge kind="green" title={item.timeline_note}>{item.days} days (official)</Badge>
+     : <Badge kind="amber" title={item.timeline_note}>~{item.days} days (estimate)</Badge>;
+ }
++
++// Text sent to the AI with [TYPE_n] placeholders shown as pills.
++export function Redacted({ text }) {
++  const parts = text.split(/(\[[A-Z]+_\d+\])/g);
++  return <>{parts.map((p, i) => /^\[[A-Z]+_\d+\]$/.test(p) ? <span key={i} className="pill">{p}</span> : p)}</>;
++}
++
++// Circular readiness gauge (0-100).
++export function Gauge({ score, size = 54 }) {
++  const r = (size - 8) / 2, c = 2 * Math.PI * r, pct = Math.max(0, Math.min(100, score));
++  const color = pct >= 80 ? "var(--green)" : pct >= 50 ? "#b7791f" : "var(--crit)";
++  return (
++    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label={`Readiness ${pct}%`}>
++      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#e6ebf2" strokeWidth="6" />
++      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={color} strokeWidth="6" strokeLinecap="round"
++              strokeDasharray={`${(pct / 100) * c} ${c}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />
++      <text x="50%" y="50%" textAnchor="middle" dominantBaseline="central" fontSize="14" fontWeight="700" fill="var(--text)">{pct}</text>
++    </svg>
++  );
++}
++
++export function Warnings({ warnings }) {
++  if (!warnings?.length) return null;
++  return (
++    <div className="warnings">
++      <b>Please check your profile ({warnings.length})</b>
++      <ul>{warnings.map((w) => <li key={w.code}>{w.message}</li>)}</ul>
++    </div>
++  );
++}
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/frontend/src/styles.css clearpath-pkg/clearpath/frontend/src/styles.css
+--- a/frontend/src/styles.css	2026-11-17 15:58:57.840068489 +0000
++++ b/frontend/src/styles.css	2026-11-17 16:27:00.712389950 +0000
+@@ -1,71 +1,141 @@
++/* ClearPath design tokens: a calm, document-like public-service look.
++   Navy = structure, crimson = critical path only, amber = estimates/needs info, green = verified/official. */
+ :root {
+-  --bg: #f5f6f8; --panel: #fff; --text: #17202a; --muted: #687280; --line: #e2e6eb;
+-  --accent: #0f6e56; --accent-soft: #e1f5ee; --red: #b42318; --red-bg: #fdecea; --amber: #8a5300; --amber-bg: #fff3dc;
+-  --green: #137a3a; --green-bg: #e5f6eb; --blue: #1d4ed8; --blue-bg: #e8eefe;
+-  font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text); background: var(--bg);
++  --bg: #f3f5f9; --panel: #ffffff; --text: #14213d; --muted: #5a6a82; --line: #dce2eb; --line-strong: #c5cfdd;
++  --navy: #0e2a4f; --navy-2: #163b6b; --primary: #1d4f91; --primary-soft: #e8eef8;
++  --crit: #b4232c; --crit-bg: #fdecec; --crit-line: #e8a2a5;
++  --amber: #8a5a00; --amber-bg: #fff4dc; --amber-line: #f0c96a;
++  --green: #11704a; --green-bg: #e2f3ea; --blue: #1d4ed8; --blue-bg: #e8eefe;
++  --radius: 10px; --shadow: 0 1px 2px rgba(16, 33, 61, .06), 0 2px 8px rgba(16, 33, 61, .04);
++  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
++  color: var(--text); background: var(--bg); font-size: 15px; line-height: 1.45;
+ }
+ * { box-sizing: border-box; }
+ body { margin: 0; }
+-h1 { margin: 0; font-size: 24px; } h2, h3 { margin: 0 0 8px; } h2 { font-size: 19px; } h3 { font-size: 16px; }
+-.muted { color: var(--muted); } .small { font-size: 13px; } .mono { font-family: ui-monospace, monospace; font-size: 12px; }
+-a { color: var(--accent); }
+-.layout { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+-.sidebar { background: #0d1b16; color: #dfe7e3; padding: 20px 16px; display: flex; flex-direction: column; gap: 10px; }
+-.brand { font-size: 24px; font-weight: 800; } .brand span { color: #5dcaa5; }
+-.tagline { color: #9fb3aa; font-size: 13px; margin: 0; }
+-.side-label { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: #7f948a; margin-top: 8px; }
++h1 { margin: 0; font-size: 22px; letter-spacing: -.01em; } h2, h3 { margin: 0 0 8px; } h2 { font-size: 18px; } h3 { font-size: 15.5px; }
++.muted { color: var(--muted); } .small { font-size: 13px; } .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
++a { color: var(--primary); }
++
++/* layout */
++.layout { display: grid; grid-template-columns: 264px 1fr; min-height: 100vh; }
++.sidebar { background: var(--navy); color: #dbe4f0; padding: 20px 16px; display: flex; flex-direction: column; gap: 10px; }
++.brand { font-size: 23px; font-weight: 800; letter-spacing: -.02em; color: #fff; } .brand span { color: #8fb8ff; }
++.tagline { color: #a9bad3; font-size: 12.5px; margin: 0; }
++.side-label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: #8296b3; margin-top: 10px; }
+ .case-list { list-style: none; padding: 0; margin: 0; flex: 1; overflow: auto; }
+-.case-list li { padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; }
+-.case-list li span { font-size: 12px; color: #9fb3aa; } .case-list li:hover { background: #17302a; } .case-list li.active { background: #1f4238; }
+-.case-list .empty { color: #7f948a; cursor: default; }
+-.disclaimer { font-size: 11px; color: #7f948a; margin: 0; }
+-.main { padding: 24px 28px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
++.case-list li { padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex; flex-direction: column; border-left: 3px solid transparent; }
++.case-list li span { font-size: 12px; color: #a9bad3; } .case-list li:hover { background: var(--navy-2); }
++.case-list li.active { background: var(--navy-2); border-left-color: #8fb8ff; }
++.case-list .empty { color: #8296b3; cursor: default; }
++.side-nav { display: flex; flex-direction: column; gap: 2px; }
++.side-nav button { background: none; border: none; color: #dbe4f0; text-align: left; padding: 8px 10px; border-radius: 8px; font: inherit; cursor: pointer; }
++.side-nav button:hover, .side-nav button.active { background: var(--navy-2); color: #fff; }
++.disclaimer { font-size: 11px; color: #8296b3; margin: 0; }
++.main { padding: 0 0 32px; display: flex; flex-direction: column; min-width: 0; }
++.topbar { background: var(--panel); border-bottom: 1px solid var(--line); padding: 12px 28px; display: flex; align-items: center; gap: 12px; }
++.topbar .title { font-weight: 700; } .topbar .sub { color: var(--muted); font-size: 13px; }
++.content { padding: 22px 28px; display: flex; flex-direction: column; gap: 16px; }
++.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; box-shadow: var(--shadow); }
+ .stack { display: flex; flex-direction: column; gap: 14px; }
+ .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .spacer { flex: 1; } .grow { flex: 1; min-width: 200px; }
+ .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+-@media (max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } .layout { grid-template-columns: 1fr; } }
+-textarea, input, select { font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
++@media (max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } .layout { grid-template-columns: 1fr; } .hud { grid-template-columns: 1fr 1fr; } }
++
++/* controls */
++textarea, input, select { font: inherit; padding: 9px 11px; border: 1px solid var(--line-strong); border-radius: 8px; background: #fff; color: var(--text); }
++textarea:focus, input:focus, select:focus { outline: 2px solid #9db9e6; outline-offset: 0; border-color: var(--primary); }
+ textarea { width: 100%; resize: vertical; }
+-.btn { background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+-.btn:disabled { opacity: .5; cursor: not-allowed; } .btn-ghost { background: #fff; color: var(--text); border: 1px solid var(--line); } .full { width: 100%; }
+-.link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 4px 0; font: inherit; text-align: left; } .link.light { color: #5dcaa5; }
+-.chip { background: var(--accent-soft); color: var(--accent); border: none; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
+-.chip.static { cursor: default; }
++.btn { background: var(--primary); color: #fff; border: none; border-radius: 8px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }
++.btn:hover { background: #18447e; } .btn:disabled { opacity: .5; cursor: not-allowed; }
++.btn-ghost { background: #fff; color: var(--text); border: 1px solid var(--line-strong); } .btn-ghost:hover { background: var(--primary-soft); }
++.full { width: 100%; } .sidebar .btn { background: #2d63b0; } .sidebar .btn:hover { background: #3a71bf; }
++.link { background: none; border: none; color: var(--primary); cursor: pointer; padding: 4px 0; font: inherit; text-align: left; } .link.light { color: #8fb8ff; }
++.chip { background: var(--primary-soft); color: var(--primary); border: 1px solid transparent; border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: 13px; font-weight: 500; }
++.chip:hover { border-color: #b8cbea; } .chip.static { cursor: default; } .chip.on { background: var(--primary); color: #fff; }
++.seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
++.seg button { background: #fff; border: none; padding: 7px 12px; font: inherit; font-size: 13px; cursor: pointer; color: var(--muted); }
++.seg button.on { background: var(--primary); color: #fff; }
+ .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+ .tab { background: none; border: none; padding: 10px 14px; cursor: pointer; font: inherit; color: var(--muted); border-bottom: 2px solid transparent; }
+-.tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
++.tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
++
++/* badges, alerts */
+ .badge { display: inline-block; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; margin-right: 4px; white-space: nowrap; }
+ .b-green { color: var(--green); background: var(--green-bg); } .b-amber { color: var(--amber); background: var(--amber-bg); }
+-.b-red { color: var(--red); background: var(--red-bg); } .b-blue { color: var(--blue); background: var(--blue-bg); } .b-grey { color: var(--muted); background: #eef0f3; }
++.b-red { color: var(--crit); background: var(--crit-bg); } .b-blue { color: var(--blue); background: var(--blue-bg); } .b-grey { color: var(--muted); background: #edf0f5; }
+ .alert { padding: 10px 12px; border-radius: 8px; font-size: 14px; }
+-.alert-error { background: var(--red-bg); color: var(--red); } .alert-warn { background: var(--amber-bg); color: var(--amber); }
+-.alert-crit { background: #fff0ec; color: #8a2a10; border: 1px solid #f3c4b4; }
+-.sent { background: #0f1720; color: #dbe4ee; padding: 12px; border-radius: 8px; white-space: pre-wrap; font-size: 13px; margin: 0; }
++.alert-error { background: var(--crit-bg); color: var(--crit); } .alert-warn { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); }
++.alert-crit { background: var(--crit-bg); color: #7d1820; border: 1px solid var(--crit-line); }
++.alert-info { background: var(--primary-soft); color: #173f73; border: 1px solid #c4d5ee; }
++
++/* case header HUD */
++.hud { display: grid; grid-template-columns: 1.3fr 1fr 1fr 1fr 1fr; gap: 10px; }
++.hud > div { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; box-shadow: var(--shadow); }
++.hud b { font-size: 22px; } .hud span { font-size: 12px; color: var(--muted); }
++.hud .crit b { color: var(--crit); }
++.gauge { display: flex; align-items: center; gap: 12px; }
++.gauge svg { flex: none; }
++.gauge > div { display: flex; flex-direction: column; gap: 2px; }
++.meter { height: 6px; background: #e6ebf2; border-radius: 99px; overflow: hidden; } .meter i { display: block; height: 100%; background: var(--primary); }
++
++/* facts */
++.sent { background: #0f1b2d; color: #dbe4ee; padding: 12px; border-radius: 8px; white-space: pre-wrap; font-size: 13.5px; margin: 0; line-height: 1.6; }
++.sent.raw { background: #f7f9fc; color: var(--text); border: 1px solid var(--line); }
++.pill { display: inline-block; background: #2b4f86; color: #fff; border-radius: 6px; padding: 0 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+ .facts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin: 10px 0; }
+ .facts-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
+-.facts-grid label.unknown select, .facts-grid label.unknown input { background: #fafbfc; }
+-.facts-grid label.need select, .facts-grid label.need input { border-color: #e0a100; background: var(--amber-bg); }
++.facts-grid label.unknown select, .facts-grid label.unknown input { background: #fafbfd; }
++.facts-grid label.need select, .facts-grid label.need input { border-color: #d39a00; background: var(--amber-bg); }
+ .facts-grid em { color: var(--amber); font-style: normal; }
+ .questions { background: var(--amber-bg); border-radius: 8px; padding: 10px 14px; font-size: 14px; } .questions ul { margin: 6px 0 0; }
++.warnings { background: #fff8e8; border: 1px solid var(--amber-line); border-radius: 8px; padding: 10px 14px; font-size: 14px; color: #6b4600; }
++.warnings ul { margin: 6px 0 0; padding-left: 18px; }
++
++/* plan */
+ .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+-.stats div { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; }
+-.stats b { font-size: 24px; } .stats span { font-size: 12px; color: var(--muted); }
++.stats div { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; }
++.stats b { font-size: 22px; } .stats span { font-size: 12px; color: var(--muted); }
++.dag-wrap { overflow-x: auto; }
++.dag-legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
++.dag-legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 5px; }
+ .levels { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px; align-items: flex-start; }
+ .level { min-width: 260px; flex: 1; display: flex; flex-direction: column; gap: 10px; }
+ .level-head { font-weight: 700; display: flex; flex-direction: column; } .level-head span { font-weight: 400; font-size: 12px; color: var(--muted); }
+-.approval { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 4px; }
+-.approval.critical { border: 2px solid #e2533a; }
++.approval { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; gap: 4px; }
++.approval.critical { border: 2px solid var(--crit); }
+ .tags { margin: 2px 0; } .details { border-top: 1px solid var(--line); padding-top: 6px; font-size: 14px; } .details p { margin: 4px 0; }
+ .source { font-size: 12px; margin-top: 6px; }
++
++/* what-if */
++.sandbox { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; align-items: end; }
++.sandbox label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
++.sandbox input[type=range] { padding: 0; }
++.delta { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
++.delta div { border-radius: 8px; padding: 12px; display: flex; flex-direction: column; background: var(--bg); }
++.delta b { font-size: 20px; } .delta span { font-size: 12px; color: var(--muted); }
++.delta .up b { color: var(--crit); } .delta .down b { color: var(--green); }
+ .compare { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+ .compare div { background: var(--bg); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; } .compare b { font-size: 18px; } .compare span { font-size: 12px; color: var(--muted); }
++.plan-list { list-style: none; padding: 0; margin: 0; }
++.plan-list li { padding: 6px 8px; border-radius: 6px; margin-bottom: 4px; font-size: 14px; display: flex; gap: 6px; align-items: baseline; }
++.plan-list li.add { background: var(--green-bg); } .plan-list li.rem { background: var(--crit-bg); text-decoration: line-through; color: #7d1820; }
+ .diff { padding: 6px 0; border-bottom: 1px solid var(--line); }
++
++/* documents */
++.dropzone { border: 2px dashed var(--line-strong); border-radius: var(--radius); padding: 18px; text-align: center; color: var(--muted); background: #fafbfd; }
++.dropzone.over { border-color: var(--primary); background: var(--primary-soft); color: var(--primary); }
+ .doc-row { margin-bottom: 6px; } .sample { margin-right: 10px; }
+-.finding { border-left: 4px solid var(--line); padding: 8px 12px; margin: 8px 0; background: #fafbfc; }
+-.finding.sev-high { border-left-color: var(--red); } .finding.sev-medium { border-left-color: #e0a100; }
++.field-chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 10px; }
++.field-chips span { background: #edf1f7; border-radius: 6px; padding: 3px 8px; font-size: 12.5px; } .field-chips b { color: var(--muted); font-weight: 600; margin-right: 4px; }
++.finding { border-left: 4px solid var(--line); padding: 8px 12px; margin: 8px 0; background: #fafbfd; border-radius: 0 8px 8px 0; }
++.finding.sev-high { border-left-color: var(--crit); } .finding.sev-medium { border-left-color: #d39a00; }
+ .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; font-size: 14px; }
+-.pair span { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; }
++.pair > div { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
++.pair span.doc { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 2px; }
++mark.diff-tok { background: #ffd9d6; color: #7d1820; border-radius: 3px; padding: 0 2px; font-weight: 700; }
++
++/* tables */
+ .table { width: 100%; border-collapse: collapse; font-size: 14px; }
+-.table th { text-align: left; color: var(--muted); font-size: 12px; padding: 8px; border-bottom: 1px solid var(--line); }
+-.table td { padding: 8px; border-bottom: 1px solid var(--line); } .table tr.overdue { background: var(--red-bg); }
++.table th { text-align: left; color: var(--muted); font-size: 12px; padding: 8px; border-bottom: 1px solid var(--line); font-weight: 600; }
++.table td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; } .table tr.overdue { background: var(--crit-bg); }
++.num { text-align: right; font-variant-numeric: tabular-nums; }
+diff -ruN '--exclude=__pycache__' '--exclude=*.pdf' '--exclude=results_offline*' baseline/pytest.ini clearpath-pkg/clearpath/pytest.ini
+--- a/pytest.ini	1970-01-01 00:00:00.000000000 +0000
++++ b/pytest.ini	2026-11-17 16:27:00.713067423 +0000
+@@ -0,0 +1,3 @@
++[pytest]
++pythonpath = backend
++testpaths = backend/tests

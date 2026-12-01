@@ -1,0 +1,31 @@
+# Support schemes, evaluated with the same three-valued engine.
+snapshot_date: 2026-11-17
+schemes:
+  - id: PMFME
+    name: PM Formalisation of Micro Food Processing Enterprises (PMFME)
+    benefit: "Credit-linked capital subsidy for micro food processing units (amount and conditions to confirm)."
+    applies_if:
+      all:
+        - {fact: sector, op: eq, value: food_processing}
+        - {fact: employees, op: lt, value: 10}
+    source: "https://pmfme.mofpi.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+  - id: CMEGP
+    name: Chief Minister's Employment Generation Programme (Maharashtra)
+    benefit: "Subsidy on bank loans for new micro enterprises."
+    applies_if:
+      all:
+        - {fact: stage, op: eq, value: planning}
+    source: "https://maha-cmegp.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+  - id: PMEGP
+    name: Prime Minister's Employment Generation Programme (PMEGP)
+    benefit: "Margin-money subsidy for new micro enterprises."
+    applies_if:
+      all:
+        - {fact: stage, op: eq, value: planning}
+    source: "https://www.kviconline.gov.in/pmegpeportal/"
+    last_checked: 2026-11-17
+    verified: false

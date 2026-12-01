@@ -1,0 +1,14 @@
+fastapi>=0.110
+uvicorn[standard]
+python-multipart
+pydantic>=2
+python-dotenv
+google-genai>=1.0
+pyyaml
+pypdf
+pymupdf
+pillow
+pytesseract
+rapidfuzz
+httpx
+pytest

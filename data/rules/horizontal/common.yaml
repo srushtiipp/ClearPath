@@ -1,0 +1,333 @@
+# LAYER 1: horizontal rules -- evaluated for EVERY business, whatever the sector.
+# verified: true  -> condition checked against the official page in `source`.
+# verified: false -> taken from a secondary summary of the law; a team member must
+#                    confirm it on the official page before flipping to true.
+# official_timeline_days is filled ONLY from an official source; otherwise
+# estimate_days is used and the UI labels it "estimate".
+snapshot_date: 2026-11-17
+rules:
+  - id: GST_REG
+    name: GST registration
+    authority: GST Department (GSTN portal)
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      any:
+        - all:
+            - {fact: supply_type, op: eq, value: goods}
+            - {fact: annual_turnover_lakh, op: gt, value: 40}
+        - all:
+            - {fact: supply_type, op: eq, value: services}
+            - {fact: annual_turnover_lakh, op: gt, value: 20}
+        - {fact: interstate_sales, op: eq, value: true}
+        - {fact: sells_on_marketplace, op: eq, value: true}
+    why: "Turnover above the GST threshold (Rs 40 lakh goods / Rs 20 lakh services in Maharashtra), or inter-state supply of goods, or selling through an e-commerce operator."
+    depends_on: []
+    documents: [pan_card, identity_proof, premises_proof, bank_proof, photo]
+    official_timeline_days: null
+    estimate_days: 7
+    estimate_note: "CGST Rules state 7 working days (30 if physical verification); to be confirmed on the official page."
+    fee_inr: 0
+    source: "https://www.gst.gov.in/"
+    source_note: "Threshold figures confirmed via secondary summary (FY 2026-27)."
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: UDYAM_REG
+    name: Udyam (MSME) registration
+    authority: Ministry of MSME (Udyam portal)
+    layer: horizontal
+    sector: all
+    mandatory: false
+    applies_if:
+      all:
+        - {fact: annual_turnover_lakh, op: lte, value: 50000}
+    why: "Free, online, self-declared MSME registration with PAN and Aadhaar; needed for MSME schemes and priority lending. Recommended, not mandatory. A GSTIN is asked for only where GST registration is itself required, so Udyam does not wait for GST."
+    depends_on: []
+    documents: [aadhaar_number, pan_card, bank_proof]
+    official_timeline_days: null
+    estimate_days: 1
+    fee_inr: 0
+    source: "https://udyamregistration.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: OSH_ESTABLISHMENT_REG
+    name: Establishment registration (OSH Code 2020, 10+ workers)
+    authority: Labour Department, Govt of Maharashtra
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: employees, op: gte, value: 10}
+    why: "Under the Occupational Safety, Health and Working Conditions Code 2020 (in force 21 Nov 2025) establishments with 10 or more workers register under the Code. Maharashtra clarified on 30 Apr 2026 that these establishments no longer register separately under section 6 of the Shops and Establishments Act 2017."
+    depends_on: []
+    documents: [identity_proof, premises_proof, photo, employee_list]
+    official_timeline_days: null
+    estimate_days: 7
+    fee_inr: null
+    source: "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2025/nov/doc20251122702801.pdf"
+    source_note: "10-worker registration threshold: PIB explainer on the OSH Code (22 Nov 2025). Maharashtra's 30 Apr 2026 clarification seen via SCC Online (https://www.scconline.com/blog/post/2026/05/02/maharashtra-govt-clarifies-establishment-registration-explained/); confirm the state order."
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: SHOPACT_INTIMATION
+    name: Shops & Establishments intimation (under 10 workers)
+    authority: Labour Department, Govt of Maharashtra
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: employees, op: gte, value: 1}
+        - {fact: employees, op: lt, value: 10}
+    why: "Section 7, Maharashtra Shops and Establishments Act 2017: an employer with fewer than 10 workers gives an online intimation of commencement within 60 days of starting business. Applies whatever the premises."
+    depends_on: []
+    documents: [identity_proof, premises_proof]
+    official_timeline_days: null
+    estimate_days: 1
+    estimate_note: "Online intimation; the Act's 60 days is the deadline for filing it, not a processing time."
+    fee_inr: 0
+    source: "https://www.indiacode.nic.in/bitstream/123456789/19710/1/shops_and_establishments.pdf"
+    source_note: "Sections 6 and 7 read on India Code (Maharashtra Act LXI of 2017). Businesses with no workers at all are not flagged; confirm."
+    last_checked: 2026-11-17
+    verified: true
+
+  - id: PROF_TAX_PTEC
+    name: Professional Tax enrolment (PTEC)
+    authority: Maharashtra GST Department
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: stage, op: in, value: [planning, operating]}
+    why: "Persons carrying on a trade or business in Maharashtra enrol for professional tax."
+    depends_on: []
+    documents: [pan_card, identity_proof, premises_proof]
+    official_timeline_days: null
+    estimate_days: 3
+    fee_inr: null
+    source: "https://mahagst.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: PROF_TAX_PTRC
+    name: Professional Tax registration as employer (PTRC)
+    authority: Maharashtra GST Department
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: employees, op: gte, value: 1}
+    why: "Employers deduct professional tax from salaries and need an employer registration."
+    depends_on: [PROF_TAX_PTEC]
+    depends_basis: "estimate: usually done together with or after PTEC"
+    documents: [pan_card, premises_proof]
+    official_timeline_days: null
+    estimate_days: 3
+    fee_inr: null
+    source: "https://mahagst.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: ESIC_REG
+    name: ESIC registration
+    authority: Employees' State Insurance Corporation
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: employees, op: gte, value: 10}
+    why: "Establishments with 10 or more employees are covered by ESI."
+    depends_on: []
+    documents: [pan_card, premises_proof, employee_list]
+    official_timeline_days: null
+    estimate_days: 3
+    fee_inr: 0
+    source: "https://www.esic.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: EPF_REG
+    name: EPF registration
+    authority: Employees' Provident Fund Organisation
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: employees, op: gte, value: 20}
+    why: "Establishments with 20 or more employees must register with EPFO."
+    depends_on: []
+    documents: [pan_card, premises_proof, employee_list]
+    official_timeline_days: null
+    estimate_days: 3
+    fee_inr: 0
+    source: "https://www.epfindia.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: MPCB_CTE
+    name: MPCB Consent to Establish
+    authority: Maharashtra Pollution Control Board
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: premises_type, op: eq, value: industrial}
+        - {fact: pollution_category, op: in, value: [green, orange, red, blue]}
+    why: "Industries in the Green, Orange, Red or Blue category (CPCB categorisation) need consent before setting up. White category units are exempt and only inform the Board. The prototype checks this for industrial premises only."
+    depends_on: []
+    documents: [premises_proof, layout_plan, machinery_list, project_report]
+    official_timeline_days: 30
+    official_timeline_if:
+      all:
+        - {fact: pollution_category, op: eq, value: green}
+        - {fact: capital_investment_crore, op: lte, value: 100}
+    estimate_days: null
+    timeline_note: "MPCB notified services: 30 days for Green category up to Rs 100 crore capital investment. Other categories or larger units: timeline not encoded yet, check MPCB's notified services."
+    fee_inr: null
+    source: "https://mpcb.gov.in/en/node/6866"
+    source_note: "30-day timeline read on MPCB's notified-services page. Applicability by CPCB category taken from secondary summaries of the CPCB directions; needs official check."
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: MPCB_CTO
+    name: MPCB Consent to Operate
+    authority: Maharashtra Pollution Control Board
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: premises_type, op: eq, value: industrial}
+        - {fact: pollution_category, op: in, value: [green, orange, red, blue]}
+    why: "After establishment, a Green/Orange/Red/Blue category unit needs consent to start operating."
+    depends_on: [MPCB_CTE, FACTORY_LICENCE]
+    depends_basis: "CTO follows CTE (official); after factory licence is an estimate of usual order."
+    documents: [mpcb_cte_certificate, premises_proof]
+    official_timeline_days: 30
+    official_timeline_if:
+      all:
+        - {fact: pollution_category, op: eq, value: green}
+        - {fact: capital_investment_crore, op: lte, value: 100}
+    estimate_days: null
+    timeline_note: "MPCB notified services: first-time CTO, Green category up to Rs 100 crore, 30 days. Other cases: not encoded yet."
+    fee_inr: null
+    source: "https://mpcb.gov.in/en/node/6866"
+    source_note: "Same basis as MPCB_CTE; needs official check."
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: MPCB_WHITE_INTIMATION
+    name: MPCB intimation (White category, no consent needed)
+    authority: Maharashtra Pollution Control Board
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: premises_type, op: eq, value: industrial}
+        - {fact: pollution_category, op: eq, value: white}
+    why: "White category activities are exempt from Consent to Establish and Consent to Operate; the unit informs the Board instead."
+    depends_on: []
+    documents: [premises_proof]
+    official_timeline_days: null
+    estimate_days: 1
+    fee_inr: null
+    source: "https://mpcb.gov.in/en/node/6866"
+    source_note: "White-category exemption from CPCB directions via secondary summaries; needs official check."
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: FACTORY_LICENCE
+    name: Factory registration & licence (OSH Code 2020)
+    authority: Directorate of Industrial Safety and Health, Maharashtra
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: sector, op: in, value: [food_processing, textiles, engineering, pharma, printing, furniture]}
+        - any:
+            - all:
+                - {fact: uses_power, op: eq, value: true}
+                - {fact: employees, op: gte, value: 20}
+            - all:
+                - {fact: uses_power, op: eq, value: false}
+                - {fact: employees, op: gte, value: 40}
+    why: "A factory licence is needed where a manufacturing process is carried on with 20+ workers using power, or 40+ without (OSH Code 2020, in force 21 Nov 2025; was 10/20 under the Factories Act 1948). The prototype treats the manufacturing sectors in the registry as carrying on a manufacturing process."
+    depends_on: [MPCB_CTE]
+    depends_basis: "estimate: usual order"
+    documents: [layout_plan, machinery_list, premises_proof, identity_proof]
+    official_timeline_days: null
+    estimate_days: 30
+    fee_inr: null
+    source: "https://static.pib.gov.in/WriteReadData/specificdocs/documents/2025/nov/doc20251122702801.pdf"
+    source_note: "PIB explainer on the OSH Code (22 Nov 2025): licence threshold raised from 10 to 20 workers with power and from 20 to 40 without. Commencement: Ministry of Labour press release of 21 Nov 2025 (https://labour.gov.in/sites/default/files/pib2192463.pdf)."
+    last_checked: 2026-11-17
+    verified: true
+
+  - id: FIRE_NOC
+    name: Fire NOC
+    authority: Maharashtra Fire Services / local fire brigade
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: premises_type, op: eq, value: industrial}
+    why: "Industrial premises need fire safety clearance (exact building criteria to be confirmed)."
+    depends_on: []
+    documents: [layout_plan, premises_proof]
+    official_timeline_days: null
+    estimate_days: 15
+    fee_inr: null
+    source: "https://mahafireservice.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: PMC_TRADE_LICENCE
+    name: PMC trade / health licence (Pune)
+    authority: Pune Municipal Corporation
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: city, op: eq, value: Pune}
+        - {fact: premises_type, op: in, value: [rented, owned, industrial]}
+    why: "Commercial premises in PMC limits need a municipal trade/health licence (exact trade list to be confirmed)."
+    depends_on: []
+    documents: [premises_proof, owner_noc, identity_proof]
+    official_timeline_days: null
+    estimate_days: 15
+    fee_inr: null
+    source: "https://www.pmc.gov.in/"
+    last_checked: 2026-11-17
+    verified: false
+
+  - id: LEGAL_METROLOGY
+    name: Legal Metrology packer registration
+    authority: Legal Metrology, Govt of Maharashtra
+    layer: horizontal
+    sector: all
+    mandatory: true
+    applies_if:
+      all:
+        - {fact: sells_packaged, op: eq, value: true}
+    why: "Manufacturers/packers of pre-packaged goods register under the Legal Metrology (Packaged Commodities) Rules, 2011."
+    depends_on: []
+    documents: [identity_proof, premises_proof, product_label_sample]
+    official_timeline_days: null
+    estimate_days: 15
+    fee_inr: null
+    source: "https://legalmetrology.maharashtra.gov.in/"
+    last_checked: 2026-11-17
+    verified: false

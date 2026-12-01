@@ -1,0 +1,14 @@
+# Sector registry (Layer 4). Only "covered" sectors have a verified rule file.
+# Adding a sector = add a YAML file in rules/sectors/ + flip status here. No code changes.
+snapshot_date: 2026-11-17
+sectors:
+  - {key: food_processing, name: "Food processing (bakery, snacks, packaged food)", nic_division: "10", status: covered, rule_file: food_processing.yaml}
+  - {key: textiles, name: "Textiles and garments", nic_division: "13-14", status: rules_not_yet_added}
+  - {key: engineering, name: "Small engineering / fabrication units", nic_division: "25", status: rules_not_yet_added}
+  - {key: it_services, name: "IT and software services", nic_division: "62", status: rules_not_yet_added}
+  - {key: retail_trade, name: "Retail shop / trading", nic_division: "47", status: rules_not_yet_added}
+  - {key: restaurant, name: "Restaurant, cafe, catering", nic_division: "56", status: rules_not_yet_added}
+  - {key: pharma, name: "Pharmaceuticals", nic_division: "21", status: rules_not_yet_added}
+  - {key: printing, name: "Printing and packaging", nic_division: "18", status: rules_not_yet_added}
+  - {key: furniture, name: "Furniture manufacturing", nic_division: "31", status: rules_not_yet_added}
+  - {key: transport, name: "Transport and logistics", nic_division: "49", status: rules_not_yet_added}

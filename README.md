@@ -1,6 +1,6 @@
 # ClearPath
 
-An AI-assisted approval planner for entrepreneurs in Maharashtra (based on SIH26130).
+An AI-assisted approval planner for entrepreneurs in Maharashtra.
 
 **The LLM extracts facts, the rules engine decides, and graph algorithms plan.**
 Personal data is redacted before any AI call; documents are checked locally and never sent to the AI.
